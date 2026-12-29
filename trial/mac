@@ -1,0 +1,188 @@
+#!/usr/bin/ruby
+# Only the host scheduler and its Linear checks need the tracker credential.
+require 'fileutils'
+require 'json'
+require 'yaml'
+require 'open3'
+require 'digest'
+
+def linear_key(root)
+  keys = File.readlines(File.join(root, '.env')).map do |line|
+    line[/\A\s*(?:export\s+)?LINEAR_API_KEY\s*=\s*["']?([a-zA-Z0-9_-]+)["']?\s*(?:#.*)?\z/, 1]
+  end.compact
+  abort 'Expected one LINEAR_API_KEY in .env' unless keys.size == 1
+  keys.first
+end
+
+def read_todo(root, control, project, env)
+  helper = File.join(root, '.agents/skills/linear/scripts/linear_graphql.py')
+  data, _, status = Open3.capture3(env, 'python3', helper, '--query-file', File.join(__dir__, 'ready.graphql'),
+                                  '--variables', JSON.generate(slug: project.fetch('slugId')), chdir: control, unsetenv_others: true)
+  abort 'Could not verify the trial project in Linear.' unless status.success?
+  live = JSON.parse(data).dig('data', 'projects', 'nodes', 0)
+  abort 'Trial project changed or missing' unless live && live['id'] && live['id'] == project['id'] &&
+    live['name'] == project['name'] && live['slugId'] == project.fetch('slugId')
+  pending = live.fetch('issues')
+  abort 'Incomplete Todo list. Narrow the trial queue.' unless pending.dig('pageInfo', 'hasNextPage') == false
+  pending.fetch('nodes')
+end
+
+# One known predecessor per dependent in this trial. Never infer independence
+# from Linear alone. A missing link is exactly the mistake this must catch.
+def required_blocker(project, ticket)
+  issue = ticket.fetch('identifier')
+  rule = project.fetch('dependencies')[issue]
+  relations = ticket.fetch('inverseRelations')
+  abort 'Incomplete blocking links' unless relations.dig('pageInfo', 'hasNextPage') == false
+  blockers = relations.fetch('nodes').select { |link| link.fetch('type') == 'blocks' }
+  return if rule.nil? && blockers.empty?
+  blocker = blockers.first&.fetch('issue')
+  abort "Unexpected or missing blocking link for #{issue}" unless
+    rule && blockers.size == 1 && blocker && blocker['identifier'] == rule['requires'] &&
+    blocker.dig('project', 'id') == project['id']
+  blocker
+end
+
+def verify_checkout(commit, seed)
+  # No credentials or host Git settings. Include ignored files in the check.
+  git = lambda do |*args|
+    env = { 'PATH' => '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM' => '1', 'GIT_CONFIG_GLOBAL' => '/dev/null',
+            'GIT_NO_REPLACE_OBJECTS' => '1', 'GIT_OPTIONAL_LOCKS' => '0' }
+    out, _, status = Open3.capture3(env, '/usr/bin/git', '-c', 'core.fsmonitor=false', *args, unsetenv_others: true)
+    abort 'Cannot verify checkout' unless status.success?
+    out.strip
+  end
+  # Compare files using the trusted seed's Git index. A reused workspace
+  # can mark a file "skip-worktree" and hide edits from its own git status.
+  abort 'Expected a clean checkout of the verified commit' unless
+    File.directory?('.git') && !File.symlink?('.git') &&
+    git.call('-C', seed, 'rev-parse', '--verify', 'refs/heads/develop^{commit}') == commit &&
+    git.call('-C', seed, 'rev-parse', '--verify', 'HEAD^{commit}') == commit &&
+    git.call('rev-parse', '--verify', 'HEAD^{commit}') == commit &&
+    git.call('diff-index', '--cached', '--quiet', 'HEAD', '--').empty? &&
+    git.call("--git-dir=#{seed}/.git", "--work-tree=#{Dir.pwd}",
+             'status', '--porcelain', '--ignored', '--untracked-files=all', '--', '.',
+             ':(exclude).opensymphony', ':(exclude).opensymphony.after_create.json').empty?
+end
+
+File.umask(0077)
+root = File.expand_path('..', __dir__)
+state = File.join(root, 'var/trial')
+control = File.join(state, 'control')
+binary = File.join(root, 'target/debug/opensymphony')
+policy = YAML.safe_load(File.read(File.join(__dir__, 'model-policy.yaml')))
+action, task, *issues = ARGV
+if ARGV == ['login']
+  cli = ENV.fetch('TRIAL_CODEX_CLI', File.join(Dir.home, '.local/bin/codex'))
+  abort 'Set TRIAL_CODEX_CLI to the absolute path of the host Codex executable.' unless
+    cli.start_with?('/') && File.file?(cli) && File.executable?(cli) &&
+    !File.identical?(cli, File.join(__dir__, 'codex'))
+  home = File.join(Dir.home, '.local/share/opensymphony-mac-trial/codex')
+  FileUtils.mkdir_p(home, mode: 0700)
+  exec({ 'CODEX_HOME' => home, 'LINEAR_API_KEY' => nil }, cli,
+       '-c', 'cli_auth_credentials_store="file"', 'login')
+end
+identifier = /\A[A-Z][A-Z0-9_]*-[1-9]\d*\z/
+valid_issues = issues.uniq == issues && issues.all? { |key| key.match?(identifier) }
+abort 'Usage: trial/mac check | login | profile TASK | run TASK ISSUE | run-linked TASK ISSUE ISSUE ...' unless
+  ARGV == ['verify-start'] || (action == 'check' && ARGV.size == 1) ||
+  (action == 'profile' && ARGV.size == 2) ||
+  (action == 'run' && issues.size == 1 && valid_issues) ||
+  (action == 'run-linked' && issues.size >= 2 && valid_issues)
+
+unless action == 'verify-start'
+  task ||= 'routine_implementation'
+  profile = policy.fetch('tasks').fetch(task) { abort "Unknown task: #{task}" }
+  if profile == 'no_model'
+    puts 'Use the local template. No worker required.'
+    exit(action == 'profile' ? 0 : 1)
+  end
+  model, effort = policy.fetch('profiles').fetch(profile).values_at('model', 'effort')
+  abort 'Invalid model profile' unless model.is_a?(String) && model.match?(/\A[\w.-]+\z/) &&
+    %w[low medium high xhigh].include?(effort)
+  limits = policy.fetch('limits')
+  unknown = limits.keys - %w[allowed_models max_tokens_per_issue journey_cost_usd active_minutes]
+  abort 'Unrecognised limit' unless unknown.empty?
+  allow = limits['allowed_models']
+  abort 'Model outside allowed_models' unless allow.nil? || (allow.is_a?(Array) && allow.include?(model))
+  tokens = limits['max_tokens_per_issue']
+  abort 'Expected a positive token threshold' unless tokens.nil? || (tokens.is_a?(Integer) && tokens.positive?)
+  abort 'A hard cost or time cap cannot be guaranteed. Launch blocked.' unless
+    limits['journey_cost_usd'].nil? && limits['active_minutes'].nil?
+  puts "#{task} → #{profile} → #{model} (#{effort})"
+  exit if action == 'profile'
+end
+
+abort 'Build OpenSymphony first.' unless File.executable?(binary)
+binding_file = File.read(File.join(state, 'project.json'))
+project = JSON.parse(binding_file)
+fingerprint = Digest::SHA256.hexdigest(binding_file)
+slug = project.fetch('slugId')
+abort 'Expected a disposable trial project' unless project['name'] == 'OpenSymphony Mac Trial' &&
+  slug.match?(/\A[a-z0-9-]+\z/)
+abort 'Prepare the disposable trial checkout first.' unless File.directory?(File.join(control, '.git'))
+abort 'Unexpected symlink in trial workspace root.' if File.symlink?(control) ||
+  File.symlink?(File.join(control, 'workspaces'))
+unless action == 'check'
+  dependencies = project['dependencies']
+  abort 'Declare dependencies in project.json. Use {} only for independent tickets.' unless
+    dependencies.is_a?(Hash) && dependencies.all? do |issue, rule|
+      issue.match?(identifier) && rule.is_a?(Hash) && rule.keys.sort == %w[requires verified_commit] &&
+        rule['requires'].to_s.match?(identifier) && rule['requires'] != issue &&
+        (rule['verified_commit'].nil? || /\A[0-9a-f]{40}\z/ === rule['verified_commit'])
+    end
+end
+path = "#{__dir__}:#{Dir.home}/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+if action == 'verify-start'
+  abort 'Project binding changed. Stop and recheck the launch.' unless ENV['TRIAL_PROJECT_SHA256'] == fingerprint
+  issue = File.basename(Dir.pwd)
+  abort 'Unexpected issue workspace' unless Dir.pwd == File.join(control, 'workspaces', issue) && issue.match?(identifier)
+  env = { 'PATH' => path, 'LINEAR_API_KEY' => linear_key(root) }
+  ticket = read_todo(root, control, project, env).find { |item| item.fetch('identifier') == issue }
+  abort 'Ticket no longer in Todo' unless ticket
+  blocker = required_blocker(project, ticket)
+  if blocker
+    abort 'Prerequisite not Done' unless blocker.dig('state', 'name') == 'Done' && blocker.dig('state', 'type') == 'completed'
+    commit = dependencies.fetch(issue).fetch('verified_commit')
+    abort 'Missing independently verified commit' unless commit
+    verify_checkout(commit, File.join(state, 'seed'))
+  end
+  exit
+end
+Dir.chdir(control)
+lock = File.open('../scheduler.lock', 'w')
+abort 'Trial scheduler already active' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+lock.close_on_exec = false
+workflow = File.read(File.join(__dir__, 'WORKFLOW.md'))
+workflow.sub!('project_slug: ""', "project_slug: #{slug.to_json}")
+workflow.sub!('  max_turns: 1', "  max_turns: 1\n  max_tokens_per_issue: #{tokens}") if tokens
+settings = YAML.safe_load(workflow)
+abort 'Unexpected trial project, active states or worker limits.' unless
+  settings.dig('tracker', 'project_slug') == slug && settings.dig('tracker', 'active_states') == ['Todo'] &&
+  settings.fetch('agent').values_at('max_concurrent_agents', 'max_runs_per_issue', 'max_turns') == [1, 1, 1]
+File.write('WORKFLOW.md', workflow)
+FileUtils.copy_file(File.join(__dir__, 'config.yaml'), 'config.yaml')
+config = File.absolute_path('config.yaml')
+env = {
+  'HOME' => Dir.home, 'PATH' => path,
+  'TMPDIR' => File.join(state, 'tmp'),
+  'TRIAL_SEED' => File.join(state, 'seed'), 'OPENSYMPHONY_MODEL' => model,
+  'OPENSYMPHONY_CODEX_BIN' => File.join(__dir__, 'codex'), 'TRIAL_EFFORT' => effort,
+  'OPENSYMPHONY_HARNESS' => 'codex_app_server', 'LANG' => 'en_US.UTF-8'
+}
+env['LINEAR_API_KEY'] = linear_key(root)
+abort 'Trial configuration failed validation' unless
+  system(env, binary, 'doctor', '--config', config, unsetenv_others: true)
+tickets = read_todo(root, control, project, env)
+todo = tickets.map { |item| item.fetch('identifier') }
+puts "Verified #{project['name']} in Linear. Todo: #{todo.empty? ? 'empty' : todo.join(', ')}"
+abort 'Todo must contain exactly the requested tickets.' unless action == 'check' || todo.sort == issues.sort
+tickets.each { |item| required_blocker(project, item) } unless action == 'check'
+worker = env.fetch('OPENSYMPHONY_CODEX_BIN')
+abort 'The isolated worker needs a dedicated Codex login. Use trial/mac login.' unless
+  system(env.reject { |key, _| key == 'LINEAR_API_KEY' }, worker, 'login', 'status', unsetenv_others: true)
+exit if action == 'check'
+env[action == 'run-linked' ? 'TRIAL_ISSUES' : 'TRIAL_ISSUE'] = issues.join(',')
+env['TRIAL_PROJECT_SHA256'] = fingerprint
+env['TRIAL_LIVE'] = '1'
+exec(env, binary, 'run', '--config', config, unsetenv_others: true, close_others: false)

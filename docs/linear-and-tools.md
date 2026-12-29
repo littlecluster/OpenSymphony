@@ -73,8 +73,17 @@ Linear API quota:
   children are included so parent neutrality is preserved during reconciliation
 - dispatch discovery uses a lightweight active-issue summary query every 60s
 - terminal cleanup reads run at startup and then every 5 minutes
-- full-detail active issue reads run at startup, for selected dispatches, and
-  then hourly
+- the full list of active issues refreshes at startup and then hourly. Between
+  discovery passes, a ticket that wakes up, reaches its retry time or gets a
+  free worker slot needs a fresh detail read before dispatch. The scheduler
+  checks the ticket ID, project, active state and dependencies again. Missing
+  or rate-limited reads leave the ticket waiting.
+
+Each explicit `blocks` relation requires a predecessor with Linear state type
+`completed`. A `canceled` predecessor remains terminal for its own cleanup
+but leaves the dependent issue blocked. The scheduler retains the state type
+even when a team names a cancellation state “Closed”. This stricter dispatch
+rule leaves the separate parent and child eligibility checks unchanged.
 
 Multi-project central routing keeps the configured project identities as
 parallel vectors rather than collapsing them into one scalar selector:

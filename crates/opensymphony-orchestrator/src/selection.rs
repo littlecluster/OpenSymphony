@@ -1,6 +1,13 @@
 use std::collections::HashSet;
 
-use crate::opensymphony_domain::TrackerIssue;
+use crate::opensymphony_domain::{TrackerIssue, TrackerIssueBlocker, TrackerIssueStateKind};
+
+// Cancellation ends work on the predecessor without satisfying its dependants.
+pub(super) fn blockers_completed(blockers: &[TrackerIssueBlocker]) -> bool {
+    blockers
+        .iter()
+        .all(|blocker| blocker.state.kind == TrackerIssueStateKind::Completed)
+}
 
 pub fn issue_blocked_by_non_terminal_blockers(issue: &TrackerIssue) -> bool {
     issue
@@ -21,7 +28,7 @@ pub fn parent_issue_blocked_by_incomplete_children(
 }
 
 pub fn should_dispatch_issue(issue: &TrackerIssue, terminal_states: &HashSet<String>) -> bool {
-    !issue_blocked_by_non_terminal_blockers(issue)
+    blockers_completed(&issue.blocked_by)
         && !parent_issue_blocked_by_incomplete_children(issue, terminal_states)
 }
 
@@ -181,6 +188,26 @@ mod tests {
             &issue,
             &terminal_states()
         ));
+    }
+
+    #[test]
+    fn canceled_blocker_does_not_satisfy_an_explicit_dependency() {
+        let mut dependent = issue(
+            "COE-277",
+            Some(1),
+            "2026-03-22T00:00:00Z",
+            vec![
+                blocker("COE-260", state("Done", TrackerIssueStateKind::Completed)),
+                blocker(
+                    "COE-261",
+                    state("Canceled", TrackerIssueStateKind::Canceled),
+                ),
+            ],
+            Vec::new(),
+        );
+        assert!(!should_dispatch_issue(&dependent, &terminal_states()));
+        dependent.blocked_by[1].state = state("Shipped", TrackerIssueStateKind::Completed);
+        assert!(should_dispatch_issue(&dependent, &terminal_states()));
     }
 
     #[test]

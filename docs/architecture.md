@@ -87,7 +87,7 @@ operator requests. The two choices are independent.
 Rust owns:
 
 - poll cadence
-- issue eligibility
+- issue eligibility, including [completed prerequisites](linear-and-tools.md#2-orchestrator-read-adapter)
 - whether an eligible issue has work for a model, and parking it when it does not ([rules](waiting-and-service-tiers.md))
 - consuming confirmed PR conflicts once per head and target, persisting the
   pending worker context and projecting provider health into snapshots

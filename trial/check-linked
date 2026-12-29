@@ -1,0 +1,225 @@
+#!/usr/bin/ruby
+# Disposable project, stubbed tracker and scheduler, real checkout hooks and workspace guard.
+require 'fileutils'
+require 'json'
+require 'open3'
+require 'tmpdir'
+require 'yaml'
+require 'digest'
+
+def expect(env, success, text, *cmd)
+  out, err, status = Open3.capture3(env, *cmd, unsetenv_others: true)
+  raise "#{cmd.inspect} returned #{status.exitstatus}\n#{out}#{err}" unless
+    status.success? == success && (out + err).include?(text)
+end
+
+Dir.mktmpdir('linked-') do |dir|
+  root = File.realpath(dir)
+  state = File.join(root, 'var/trial')
+  control = File.join(state, 'control')
+  spaces = File.join(control, 'workspaces')
+  trial = File.join(root, 'trial')
+  seed = File.join(state, 'seed')
+  worker = File.join(trial, 'codex')
+  env = { 'HOME' => root, 'PATH' => '/usr/bin:/bin' }
+  FileUtils.mkdir_p([File.join(control, '.git'), spaces, trial, File.join(root, 'target/debug')])
+  %w[mac smoke config.yaml WORKFLOW.md model-policy.yaml ready.graphql].each do |name|
+    FileUtils.cp(File.join(__dir__, name), trial)
+  end
+  project = { id: 'example', name: 'OpenSymphony Mac Trial', slugId: 'example-trial' }
+  binding_file = File.join(state, 'project.json')
+  bind = lambda do |dependencies|
+    File.write(binding_file, JSON.generate(project.merge(dependencies: dependencies)))
+    Digest::SHA256.file(binding_file).hexdigest
+  end
+  bind.call({})
+  File.write(File.join(root, '.env'), "LINEAR_API_KEY=fake-test-only\n")
+  # The launcher's private PATH starts with its trial/ directory.
+  File.write(File.join(trial, 'python3'), <<~'SH')
+    #!/bin/sh
+    test "$LINEAR_API_KEY" = fake-test-only || exit 1
+    cat fixture.json
+  SH
+  File.write(worker, <<~'SH')
+    #!/bin/sh
+    test "$*" = "login status" && test -z "${LINEAR_API_KEY+x}"
+  SH
+  binary = File.join(root, 'target/debug/opensymphony')
+  File.write(binary, <<~'SH')
+    #!/bin/sh
+    case "$1" in
+      doctor) exit 0 ;;
+      run)
+        test -n "$TRIAL_PROJECT_SHA256" || exit 1
+        # Capture only the non-secret settings a scheduler passes to hooks.
+        printf '%s\n' "TRIAL_PROJECT_SHA256=$TRIAL_PROJECT_SHA256" "TRIAL_SEED=$TRIAL_SEED" \
+          "TRIAL_LIVE=$TRIAL_LIVE" "TRIAL_ISSUE=${TRIAL_ISSUE-}" "TRIAL_ISSUES=${TRIAL_ISSUES-}" \
+          "OPENSYMPHONY_CODEX_BIN=$OPENSYMPHONY_CODEX_BIN" > scheduler.env
+        echo "approved=${TRIAL_ISSUE-}|${TRIAL_ISSUES-}."
+        ;;
+      *) exit 1 ;;
+    esac
+  SH
+  FileUtils.chmod(0700, [File.join(trial, 'python3'), worker, binary])
+  login = File.join(root, 'host-codex')
+  File.write(login, <<~'SH')
+    #!/bin/sh
+    test -z "${LINEAR_API_KEY+x}" &&
+      test "$CODEX_HOME" = "$HOME/.local/share/opensymphony-mac-trial/codex" &&
+      test "$*" = '-c cli_auth_credentials_store="file" login'
+  SH
+  FileUtils.chmod(0700, login)
+  expect(env.merge('TRIAL_CODEX_CLI' => login, 'LINEAR_API_KEY' => 'fake-test-only'), true, '', File.join(trial, 'mac'), 'login')
+  expect(env.merge('TRIAL_CODEX_CLI' => worker), false, 'TRIAL_CODEX_CLI', File.join(trial, 'mac'), 'login')
+  expect(env.merge('TRIAL_SMOKE_TEST' => '../outside.test.mjs'), false, 'TRIAL_SMOKE_TEST', File.join(trial, 'smoke'))
+  queue = lambda do |ids, more = false, id = project[:id], links = {}|
+    nodes = ids.map do |key|
+      { identifier: key, inverseRelations: { nodes: links.fetch(key, []), pageInfo: { hasNextPage: false } } }
+    end
+    issues = { nodes: nodes, pageInfo: { hasNextPage: more } }
+    data = { data: { projects: { nodes: [project.merge(id: id, issues: issues)] } } }
+    File.write(File.join(control, 'fixture.json'), JSON.generate(data))
+  end
+  run = lambda do |ok, text, action, *ids|
+    expect(env, ok, text, File.join(trial, 'mac'), action, 'permissions_or_data_integrity', *ids)
+  end
+  ids = %w[DEMO-1 DEMO-2 DEMO-10]
+  queue.call(ids.reverse)
+  run.call(true, 'approved=|DEMO-1,DEMO-2,DEMO-10.', 'run-linked', *ids)
+  run.call(false, 'Todo', 'run-linked', *ids.first(2))
+  run.call(false, 'Todo', 'run-linked', *ids, 'DEMO-3')
+  run.call(false, 'Todo', 'run', 'DEMO-1')
+  run.call(false, 'Usage', 'run-linked', 'DEMO-1')
+  run.call(false, 'Usage', 'run-linked', 'DEMO-1', 'DEMO-1')
+  run.call(false, 'Usage', 'run-linked', 'DEMO-1', '../DEMO-2')
+  queue.call(ids, true)
+  run.call(false, 'Todo', 'run-linked', *ids)
+  queue.call(ids, false, 'wrong')
+  run.call(false, 'project changed', 'run-linked', *ids)
+  queue.call(ids.last(2))
+  run.call(true, 'approved=|DEMO-2,DEMO-10.', 'run-linked', *ids.last(2))
+  queue.call(['DEMO-1'])
+  run.call(true, 'approved=DEMO-1|.', 'run', 'DEMO-1')
+  original = File.read(File.join(__dir__, 'WORKFLOW.md'))
+  %w[max_concurrent_agents max_runs_per_issue max_turns].each do |field|
+    File.write(File.join(trial, 'WORKFLOW.md'), original.sub("#{field}: 1", "#{field}: 2"))
+    run.call(false, 'worker limits', 'run', 'DEMO-1')
+  end
+  File.write(File.join(trial, 'WORKFLOW.md'), original)
+  puts 'Single and linked selections passed. Subsets, extras, duplicates, unsafe IDs, incomplete results and changed project refused.'
+
+  # Test the launcher's exact Todo guard again in both modes with a declared
+  # dependency. Canceled and unfinished blockers must not halt the scheduler.
+  predecessor = 'DEMO-1'
+  successor = 'DEMO-2'
+  rule = { requires: predecessor, verified_commit: nil }
+  blocked_by = lambda do |name, type, issue = predecessor|
+    { successor => [{ type: 'blocks', issue: { identifier: issue, project: { id: project[:id] },
+                                              state: { name: name, type: type } } }] }
+  end
+  queue.call([successor])
+  File.write(binding_file, JSON.generate(project))
+  run.call(false, 'Declare dependencies', 'run', successor)
+  bind.call(successor => rule.merge(verified_commit: 'develop'))
+  run.call(false, 'Declare dependencies', 'run', successor)
+  bind.call(successor => rule)
+  run.call(false, 'blocking link', 'run', successor)
+  queue.call(ids.last(2), false, project[:id], blocked_by.call('Canceled', 'canceled'))
+  run.call(true, 'approved=|DEMO-2,DEMO-10.', 'run-linked', *ids.last(2))
+  scheduler_env = lambda do
+    settings = File.readlines(File.join(control, 'scheduler.env')).map { |line| line.chomp.split('=', 2) }.to_h
+    env.merge(settings).merge('LINEAR_API_KEY' => 'fake-test-only')
+  end
+  live = scheduler_env.call
+  queue.call(ids, false, project[:id], blocked_by.call('Todo', 'unstarted'))
+  run.call(true, 'approved=|DEMO-1,DEMO-2,DEMO-10.', 'run-linked', *ids)
+  queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed'))
+  run.call(true, 'approved=DEMO-2|.', 'run', successor)
+  one = scheduler_env.call
+
+  FileUtils.cp(File.join(__dir__, 'codex'), worker)
+  workflow = YAML.safe_load(File.read(File.join(control, 'WORKFLOW.md')))
+  raise 'Worker limits changed' unless workflow.fetch('agent').values_at('max_concurrent_agents', 'max_runs_per_issue', 'max_turns') == [1, 1, 1]
+  raise 'Active states changed' unless workflow.dig('tracker', 'active_states') == ['Todo']
+  expect(env, true, '', 'git', 'init', '-q', '-b', 'develop', seed)
+  expect(env, true, '', 'git', '-C', seed, '-c', 'user.name=Trial', '-c', 'user.email=test@localhost',
+         'commit', '-q', '--allow-empty', '-m', 'Fixture')
+  base = env.merge('OPENSYMPHONY_CODEX_BIN' => worker, 'TRIAL_SEED' => seed)
+  linked = base.merge('TRIAL_ISSUES' => 'DEMO-2,DEMO-10')
+  hooks = workflow.fetch('hooks')
+  check = lambda do |path, settings, allowed|
+    FileUtils.mkdir_p(path) unless File.symlink?(path)
+    Dir.chdir(path) do
+      expect(settings, allowed, '', '/bin/sh', '-c', hooks.fetch('after_create'))
+      raise "Unexpected clone in #{path}" unless File.directory?('.git') == allowed
+      expect(settings, allowed, '', '/bin/sh', '-c', hooks.fetch('before_run'))
+      expect(settings, allowed, '', worker, 'check-workspace')
+      # No runtime is installed here. A rejected path must stop before any runtime check.
+      expect(settings, false, allowed ? 'Missing Linux' : 'Refusing work', worker, 'app-server', '--stdio')
+    end
+  end
+  check.call(File.join(spaces, 'DEMO-2'), linked, true)
+  check.call(File.join(spaces, 'DEMO-10'), linked, true)
+  check.call(File.join(spaces, 'DEMO-1'), linked, false)
+  check.call(File.join(spaces, 'DEMO-3'), linked, false)
+  check.call(File.join(spaces, 'DEMO-4'), base.merge('TRIAL_ISSUE' => 'DEMO-4'), true)
+  check.call(File.join(spaces, 'DEMO-5'), base.merge('TRIAL_ISSUE' => 'DEMO-4'), false)
+  check.call(File.join(spaces, 'DEMO-9'), linked.merge('TRIAL_ISSUE' => 'DEMO-9'), false)
+  check.call(File.join(root, 'elsewhere/DEMO-2'), linked, false)
+  outside = File.join(root, 'elsewhere/DEMO-6')
+  FileUtils.mkdir_p(outside)
+  File.symlink(outside, File.join(spaces, 'DEMO-6'))
+  check.call(File.join(spaces, 'DEMO-6'), base.merge('TRIAL_ISSUES' => 'DEMO-6,DEMO-7'), false)
+  check.call(File.join(spaces, 'NOT-A-TICKET'), base.merge('TRIAL_ISSUE' => 'NOT-A-TICKET', 'TRIAL_LIVE' => '1'), true)
+  puts 'Checkout, reuse and worker guards passed. Unlisted, prefix-only, outside and symlink workspaces refused. One worker, one run, one turn.'
+
+  # A dependency belongs to the project, even when only the successor is in Todo.
+  dependent = File.join(spaces, successor)
+  start = lambda do |path, settings, error = nil|
+    Dir.chdir(path) do
+      expect(settings, error.nil?, error.to_s, '/bin/sh', '-c', hooks.fetch('before_run'))
+      expect(settings, false, error || 'Missing Linux', worker, '--dangerously-bypass-hook-trust',
+             '-c', 'service_tier="default"', 'app-server', '--stdio')
+    end
+  end
+  queue.call(ids.last(2), false, project[:id], blocked_by.call('Canceled', 'canceled'))
+  start.call(dependent, linked.merge('TRIAL_LIVE' => '1'), 'Refusing work')
+  start.call(dependent, live, 'not Done')
+  start.call(File.join(spaces, 'DEMO-10'), live)
+  queue.call(ids, false, project[:id], blocked_by.call('Todo', 'unstarted'))
+  start.call(dependent, live, 'not Done')
+  queue.call([successor])
+  start.call(dependent, one, 'blocking link')
+  queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed', 'DEMO-3'))
+  start.call(dependent, one, 'blocking link')
+  queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed'))
+  start.call(dependent, one, 'verified commit')
+
+  File.write(File.join(seed, 'slot.txt'), "verified slot check\n")
+  expect(env, true, '', 'git', '-C', seed, 'add', 'slot.txt')
+  expect(env, true, '', 'git', '-C', seed, '-c', 'user.name=Trial', '-c', 'user.email=test@localhost',
+         'commit', '-q', '-m', 'Verified prerequisite')
+  rule[:verified_commit] = Open3.capture3(env, 'git', '-C', seed, 'rev-parse', 'HEAD', unsetenv_others: true).first.strip
+  fingerprint = bind.call(successor => rule)
+  start.call(dependent, one, 'binding changed')
+  one['TRIAL_PROJECT_SHA256'] = fingerprint
+  start.call(dependent, one, 'checkout')
+  File.rename(dependent, File.join(root, 'stale'))
+  FileUtils.mkdir_p(dependent)
+  Dir.chdir(dependent) do
+    expect(one, true, '', '/bin/sh', '-c', hooks.fetch('after_create'))
+    FileUtils.mkdir_p('.opensymphony')
+    File.write('.opensymphony/run.json', '{}')
+    File.write('.opensymphony.after_create.json', '{}')
+  end
+  start.call(dependent, one)
+  File.write(File.join(dependent, 'slot.txt'), "old slot check\n")
+  start.call(dependent, one, 'checkout')
+  expect(env, true, '', 'git', '-C', dependent, 'update-index', '--skip-worktree', 'slot.txt')
+  start.call(dependent, one, 'checkout')
+  File.write(File.join(dependent, 'slot.txt'), "verified slot check\n")
+  start.call(dependent, one)
+  queue.call([successor])
+  start.call(dependent, one, 'blocking link')
+  puts 'Fresh and reused checkouts passed at the verified commit. Missing or wrong links, cancellation, incomplete work, missing evidence, changed settings and stale or dirty code blocked.'
+end

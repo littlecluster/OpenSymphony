@@ -455,10 +455,14 @@ Operational implications:
   in Linear and the repository selected by the workflow. In a hook-based
   project, run `git config --local --get-all remote.origin.url` in the
   target repository. Use a GitHub.com HTTPS or Git SSH origin.
+- For “Waiting for dependency completion”, check each Linear blocker. A
+  cancelled prerequisite still blocks dispatch and retries. Complete the
+  missing work or revise the dependency with the owner's approval.
 - `opensymphony run` keeps its local worker/snapshot tick every 5s, while
   Linear reads use cheaper internal cadences: running state every 30s,
   dispatch discovery every 60s, terminal cleanup every 5 minutes, and full
-  issue details hourly after startup/dispatch.
+  issue details hourly after startup. Before launching work from a previous
+  poll, the scheduler requests fresh details for the selected tickets.
   `OPENSYMPHONY_RUNNING_STATE_REFRESH_MS` overrides the running-state cadence
   with a positive millisecond value for local diagnostics and process-level
   tests; invalid values are ignored with a warning. Leave it unset against

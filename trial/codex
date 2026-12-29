@@ -1,0 +1,81 @@
+#!/bin/sh
+# Only forward specific paths and flags. No host environment or Docker socket.
+set -eu
+unset LINEAR_API_KEY
+base=$(cd "$(dirname "$0")/../var/trial" && pwd -P)
+work=/home/node
+refuse_workspace() {
+  echo 'Refusing work outside the selected issue set' >&2
+  exit 1
+}
+case "$*" in
+  'check-workspace'|'check-start'|*'app-server --stdio')
+    work=$(pwd -P)
+    issue=${work##*/}
+    case "$issue" in ''|*[!A-Za-z0-9_-]*) refuse_workspace ;; esac
+    test "$work" = "$base/control/workspaces/$issue" || refuse_workspace
+    if test -n "${TRIAL_ISSUES-}"; then
+      test -z "${TRIAL_ISSUE-}" || refuse_workspace
+      # Comma boundaries keep DEMO-1 distinct from DEMO-10.
+      case ",$TRIAL_ISSUES," in *",$issue,"*) ;; *) refuse_workspace ;; esac
+    else
+      test "$issue" = "${TRIAL_ISSUE-}" || refuse_workspace
+    fi
+    if test "$*" = check-workspace; then exit 0; fi
+    # The host reads Linear again for scheduled work. Direct, non-ticket
+    # probes use their own workspace and do not receive a project binding.
+    if test -n "${TRIAL_PROJECT_SHA256-}"; then
+      /usr/bin/env -i PATH=/usr/bin:/bin TRIAL_PROJECT_SHA256="$TRIAL_PROJECT_SHA256" \
+        "$(dirname "$0")/mac" verify-start
+    elif test "${TRIAL_LIVE-}" = 1; then
+      case "$issue" in *-[0-9]*) refuse_workspace ;; esac
+    fi
+    if test "$*" = check-start; then exit 0; fi
+    ;;
+esac
+runtime="$base/runtime/package/vendor/aarch64-unknown-linux-musl"
+test -x "$runtime/bin/codex" || { echo 'Missing Linux Codex runtime' >&2; exit 1; }
+home="$HOME/.local/share/opensymphony-mac-trial/codex"
+network=none
+session=false
+mount=
+case "$*" in
+  '--version'|'app-server --help') ;;
+  'login status') session=true ;;
+  'app-server generate-json-schema --out '*)
+    test "$#" -eq 4
+    dir=$(cd "$4" && pwd -P)
+    case "$dir" in
+      /private/var/folders/*/T/.tmp*|/private/tmp/.tmp*|"$base"/tmp/.tmp*) ;;
+      *) echo 'Unexpected schema path' >&2; exit 1 ;;
+    esac
+    test -z "$(ls -A "$dir")"
+    mount="$dir"
+    set -- app-server generate-json-schema --out "$dir"
+    ;;
+  *'app-server --stdio')
+    case "${TRIAL_EFFORT-}" in low|medium|high|xhigh) ;; *) exit 1 ;; esac
+    mount="$work"
+    session=true
+    if test "${TRIAL_LIVE-}" = 1; then network=bridge; fi
+    case "${OPENSYMPHONY_MODEL-}" in ''|*[!A-Za-z0-9._-]*) exit 1 ;; esac
+    set -- -c "model=\"$OPENSYMPHONY_MODEL\"" -c "model_reasoning_effort=\"$TRIAL_EFFORT\"" "$@"
+    ;;
+  *) echo 'Unexpected Codex command' >&2; exit 1 ;;
+esac
+set -- node:20 /opt/codex/bin/codex "$@"
+if "$session"; then
+  test -d "$home" || { echo 'No isolated Codex home' >&2; exit 1; }
+  set -- --env CODEX_HOME=/home/node/.codex --mount "type=bind,source=$home,target=/home/node/.codex" "$@"
+fi
+if test -n "$mount"; then
+  set -- --mount "type=bind,source=$mount,target=$mount" "$@"
+fi
+docker=/usr/local/bin/docker
+if ! test -x "$docker"; then docker=/opt/homebrew/bin/docker; fi
+exec "$docker" run --rm --init -i --pull=never --network "$network" \
+  --user node --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  --pids-limit 256 --memory 2g --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+  --tmpfs /home/node:rw,nosuid,nodev,uid=1000,gid=1000,size=128m \
+  --workdir "$work" \
+  --mount "type=bind,source=$runtime,target=/opt/codex,readonly" "$@"

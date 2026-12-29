@@ -38,7 +38,7 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-use super::filter_issues_for_dispatch;
+use super::selection::{blockers_completed, filter_issues_for_dispatch};
 use super::{DispatchPolicy, IssueDispatchLedger, TokenCounters};
 use super::{
     DurableOrchestratorState, HierarchyBlockedReason, HierarchySnapshot, LeaseRecord,
@@ -2493,12 +2493,7 @@ where
                 {
                     format!("Parent integration pending ({reason})")
                 }
-                _ if item.issue.blocked_by.iter().any(|b| {
-                    b.state
-                        .as_deref()
-                        .is_none_or(|s| !matches_state_name(s, &self.config.terminal_states))
-                }) =>
-                {
+                _ if item.issue.has_incomplete_blockers() => {
                     "Waiting for dependency completion".to_owned()
                 }
                 _ if item
@@ -2901,6 +2896,7 @@ where
             }
         }
 
+        let discovered = dispatch_candidates.is_some();
         if let Some(candidates) = dispatch_candidates {
             match candidates {
                 DispatchCandidates::Full {
@@ -2927,10 +2923,15 @@ where
         {
             self.refresh_running_issue_states(observed_at).await?;
         }
-        let known_candidates = self.known_dispatch_candidates(observed_at);
-        if !known_candidates.is_empty() {
-            self.dispatch_ready_issues(&known_candidates, observed_at, None)
-                .await?;
+        // Between discovery passes a free slot, wake-up or retry can make an
+        // old candidate runnable. The cache can nominate it, but only current
+        // details can confirm its project, state and prerequisites.
+        if !discovered && !self.linear_cooldown_active(observed_at) {
+            let candidates = self.known_dispatch_candidates(observed_at);
+            if !candidates.is_empty() {
+                self.dispatch_summary_candidates(&candidates, observed_at)
+                    .await?;
+            }
         }
         if self.hierarchy_state_dirty {
             self.persist_orchestrator_state().await?;
@@ -5485,7 +5486,7 @@ where
             .is_none_or(|retry| confirmed_at >= Some(retry.scheduled_at))
     }
 
-    fn known_dispatch_candidates(&self, observed_at: TimestampMs) -> Vec<TrackerIssue> {
+    fn known_dispatch_candidates(&self, observed_at: TimestampMs) -> Vec<TrackerIssueSummary> {
         self.executions
             .values()
             .filter(|execution| {
@@ -5495,6 +5496,13 @@ where
                 if execution.issue().sub_issues.is_empty()
                     && self.parent_issue_ids.contains(&execution.issue().id)
                 {
+                    return false;
+                }
+                // Parked issues already have their own observation cadence.
+                if self.issue_wait(&execution.issue().id).is_some_and(|wait| {
+                    wait.tracker_state == normalized_state_name(&execution.issue().state.name)
+                        && wait.wake_at.is_none_or(|wake_at| wake_at > observed_at)
+                }) {
                     return false;
                 }
                 match execution.status() {
@@ -5509,6 +5517,7 @@ where
                 }
             })
             .map(|execution| tracker_issue_from_normalized(execution.issue()))
+            .map(tracker_issue_summary_from_issue)
             .collect()
     }
 
@@ -6055,10 +6064,11 @@ where
             .map_or((false, false), |ledger| {
                 (ledger.is_launching(), ledger.wait.is_some())
             });
-        if (interrupted_launch || parked)
-            && !self.admit_model_run(current_execution.issue(), observed_at)
+        if ((interrupted_launch || parked)
+            && !self.admit_model_run(current_execution.issue(), observed_at))
+            || current_execution.issue().has_incomplete_blockers()
         {
-            warn!(issue_id = %issue_id, "not reattaching a recovered worker to a parked issue");
+            warn!(issue_id = %issue_id, "not reattaching a recovered worker to a blocked issue");
             // Its turn may still be running. Until the harness confirms the
             // stop, the run stays tracked and later passes repeat the request.
             if self.worker.recovered_run_may_be_live(record) {
@@ -6805,11 +6815,30 @@ where
         self.persist_orchestrator_state().await
     }
 
+    // Avoid polling a blocked issue each tick while waiting for the next discovery.
+    fn remember_incomplete_blockers(
+        &mut self,
+        id: &str,
+        blockers: &[TrackerIssueBlocker],
+    ) -> Result<(), SchedulerError> {
+        if !blockers_completed(blockers)
+            && let Some(execution) = self.executions.get_mut(&IssueId::new(id)?)
+        {
+            let mut issue = execution.issue().clone();
+            issue.blocked_by = normalize_blockers(blockers)?;
+            execution.refresh_issue(issue)?;
+        }
+        Ok(())
+    }
+
     async fn dispatch_summary_candidates(
         &mut self,
         summaries: &[TrackerIssueSummary],
         observed_at: TimestampMs,
     ) -> Result<(), SchedulerError> {
+        for summary in summaries {
+            self.remember_incomplete_blockers(&summary.id, &summary.blocked_by)?;
+        }
         let ready = filter_issue_summaries_for_dispatch(
             summaries.to_vec(),
             &self.config.terminal_state_set(),
@@ -6868,6 +6897,10 @@ where
                     );
                     continue;
                 };
+                if detailed_issue.id != summary.id {
+                    warn!(identifier = %summary.identifier, "skipping candidate whose tracker ID changed");
+                    continue;
+                }
                 if !tracker_issue_belongs_to_configured_project(&detailed_issue, &self.config) {
                     warn!(
                         identifier = %detailed_issue.identifier,
@@ -6875,6 +6908,7 @@ where
                     );
                     continue;
                 }
+                self.remember_incomplete_blockers(&detailed_issue.id, &detailed_issue.blocked_by)?;
                 let normalized = normalize_tracker_issue(&detailed_issue, &self.config)?;
                 if normalized.state.category != IssueStateCategory::Active {
                     warn!(
@@ -10419,6 +10453,24 @@ fn project_belongs_to_configured_project(
         })
 }
 
+fn normalize_blockers(
+    blockers: &[TrackerIssueBlocker],
+) -> Result<Vec<crate::opensymphony_domain::BlockerRef>, IdentifierError> {
+    blockers
+        .iter()
+        .map(|blocker| {
+            Ok(crate::opensymphony_domain::BlockerRef {
+                id: Some(IssueId::new(blocker.id.clone())?),
+                identifier: Some(IssueIdentifier::new(blocker.identifier.clone())?),
+                state: Some(blocker.state.name.clone()),
+                state_kind: Some(blocker.state.kind.clone()),
+                created_at: None,
+                updated_at: None,
+            })
+        })
+        .collect()
+}
+
 fn normalize_tracker_issue(
     issue: &TrackerIssue,
     config: &SchedulerConfig,
@@ -10451,19 +10503,7 @@ fn normalize_tracker_issue(
             None => None,
         },
         repository_binding,
-        blocked_by: issue
-            .blocked_by
-            .iter()
-            .map(|blocker| {
-                Ok(crate::opensymphony_domain::BlockerRef {
-                    id: Some(IssueId::new(blocker.id.clone())?),
-                    identifier: Some(IssueIdentifier::new(blocker.identifier.clone())?),
-                    state: Some(blocker.state.name.clone()),
-                    created_at: None,
-                    updated_at: None,
-                })
-            })
-            .collect::<Result<Vec<_>, SchedulerError>>()?,
+        blocked_by: normalize_blockers(&issue.blocked_by)?,
         sub_issues: issue
             .sub_issues
             .iter()
@@ -10723,7 +10763,10 @@ fn tracker_issue_from_normalized(issue: &NormalizedIssue) -> TrackerIssue {
                     id,
                     identifier: identifier.clone(),
                     title: identifier,
-                    state: tracker_issue_state_from_name(&state_name),
+                    state: tracker_issue_state_from_blocker(
+                        &state_name,
+                        blocker.state_kind.clone(),
+                    ),
                 })
             })
             .collect(),
@@ -10769,10 +10812,7 @@ fn should_dispatch_issue_summary(
     issue: &TrackerIssueSummary,
     terminal_states: &HashSet<String>,
 ) -> bool {
-    !issue
-        .blocked_by
-        .iter()
-        .any(|blocker| !blocker.is_terminal())
+    blockers_completed(&issue.blocked_by)
         && (issue.sub_issues.is_empty()
             || issue
                 .sub_issues
@@ -10784,8 +10824,11 @@ fn summary_priority_rank(issue: &TrackerIssueSummary) -> u8 {
     issue.priority.unwrap_or(u8::MAX)
 }
 
-fn tracker_issue_state_from_name(name: &str) -> TrackerIssueState {
-    let kind = tracker_state_kind_from_name(name);
+fn tracker_issue_state_from_blocker(
+    name: &str,
+    kind: Option<TrackerIssueStateKind>,
+) -> TrackerIssueState {
+    let kind = kind.unwrap_or_else(|| TrackerIssueStateKind::Unknown("unknown".to_owned()));
     TrackerIssueState {
         id: normalized_state_name(name),
         name: name.to_string(),

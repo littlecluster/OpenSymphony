@@ -6749,6 +6749,10 @@ async fn running_state_polling_reconciles_repository_binding_changes() {
         30_000,
     );
     refreshed.labels = vec!["repo:two".to_string()];
+    // Both the state poll and the fresh pre-launch detail now see the move.
+    scheduler.tracker_mut().active[0]
+        .labels
+        .clone_from(&refreshed.labels);
     scheduler
         .tracker_mut()
         .states
@@ -7093,6 +7097,7 @@ async fn merging_supersedes_human_review_polling_once_and_continues_same_issue()
         .await
         .expect("startup full refresh should dispatch Human Review polling");
     let first_run = scheduler.worker().launches[0].run.clone();
+    scheduler.tracker_mut().active[0].state = "Merging".into();
     scheduler.tracker_mut().states.insert(
         "lin-492".to_string(),
         tracker_state_snapshot("lin-492", "COE-492", "Merging", "started", 30_000),
@@ -7398,6 +7403,20 @@ async fn dispatch_discovery_skips_candidates_missing_or_inactive_after_detail_re
         .expect("inactive detail should skip stale summary candidate");
 
     assert_eq!(scheduler.tracker().detail_requests.len(), 2);
+    assert!(scheduler.worker().launches.is_empty());
+
+    scheduler.tracker_mut().detail_issues = Some(vec![tracker_issue(
+        "lin-other",
+        "COE-503",
+        "In Progress",
+        0,
+    )]);
+    scheduler
+        .tick(ts(180_100))
+        .await
+        .expect("a matching identifier with a different tracker ID must be skipped");
+    assert_eq!(scheduler.tracker().detail_requests.len(), 3);
+    assert!(scheduler.workspace().ensured.is_empty());
     assert!(scheduler.worker().launches.is_empty());
 }
 
@@ -12339,6 +12358,140 @@ async fn parked_after_one_run(reason: WaitReason) -> WaitSim {
     assert_eq!(sim.launches(), 1);
     assert_eq!(sim.wait_reason(), Some(reason));
     sim
+}
+
+fn prerequisite(state: &str, kind: &str) -> TrackerIssueBlocker {
+    TrackerIssueBlocker {
+        id: "lin-29".into(),
+        identifier: "COE-29".into(),
+        title: "Prerequisite".into(),
+        state: tracker_state_snapshot("lin-29", "COE-29", state, kind, 0).state,
+    }
+}
+
+#[tokio::test]
+async fn cached_dispatch_rechecks_a_new_blocker_before_minute_discovery() {
+    let mut sim = WaitSim::new("Human Review");
+    sim.poll().await;
+    sim.set_state("In Progress");
+    sim.scheduler.tracker_mut().active[0].blocked_by = vec![prerequisite("Canceled", "canceled")];
+    sim.now += 30_000;
+    sim.poll().await;
+    assert_eq!(
+        sim.launches(),
+        0,
+        "a state change alone cannot clear dependencies"
+    );
+    assert!(sim.scheduler.workspace().ensured.is_empty());
+
+    sim.scheduler.tracker_mut().active[0].blocked_by[0] = prerequisite("Shipped", "completed");
+    sim.now += 30_000;
+    sim.poll().await;
+    assert_eq!(sim.launches(), 1, "completion restores eligibility");
+}
+
+#[tokio::test]
+async fn cached_dispatch_rechecks_completion_when_a_retry_becomes_due() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.scheduler.tracker_mut().active[0].blocked_by = vec![prerequisite("Shipped", "completed")];
+    sim.poll().await;
+    sim.now += 30_000;
+    sim.poll().await; // The state refresh and the worker's finish share this tick.
+    sim.scheduler.tracker_mut().active[0].blocked_by[0] = prerequisite("Closed", "canceled");
+    sim.poll().await;
+    assert_eq!(
+        sim.launches(),
+        1,
+        "an earlier state read cannot clear a later retry"
+    );
+}
+
+#[tokio::test]
+async fn cached_dispatch_waits_for_current_details_after_a_failed_read() {
+    let mut sim = WaitSim::new("Human Review");
+    sim.poll().await;
+    sim.set_state("In Progress");
+    sim.scheduler.tracker_mut().detail_issues = Some(Vec::new());
+    sim.now += 30_000;
+    sim.poll().await;
+    assert_eq!(
+        sim.launches(),
+        0,
+        "missing details must not fall back to the cache"
+    );
+
+    let tracker = sim.scheduler.tracker_mut();
+    tracker.detail_issues = None;
+    tracker
+        .detail_errors
+        .push_back(FakeError::rate_limited(Duration::from_secs(10)));
+    sim.poll().await;
+    sim.poll().await;
+    assert_eq!(sim.launches(), 0, "a rate limit must pause dispatch");
+    sim.poll().await;
+    assert_eq!(sim.launches(), 1);
+}
+
+#[tokio::test]
+async fn discovery_cancellation_overrides_cached_dispatch_but_allows_independent_work() {
+    let mut sim = WaitSim::new("Human Review");
+    sim.poll().await;
+    sim.set_state("In Progress");
+    let tracker = sim.scheduler.tracker_mut();
+    tracker.active[0].blocked_by = vec![prerequisite("Canceled", "canceled")];
+    tracker
+        .active
+        .push(tracker_issue("lin-31", "COE-31", "In Progress", 0));
+    sim.now += MINUTE_MS;
+    sim.poll().await;
+    assert_eq!(sim.scheduler.workspace().ensured, vec!["COE-31"]);
+}
+
+#[tokio::test]
+async fn canceled_blocker_holds_retries_across_discovery_and_restart() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.scheduler.tracker_mut().active[0].blocked_by = vec![prerequisite("Shipped", "completed")];
+    sim.poll().await;
+    assert_eq!(sim.launches(), 1);
+    sim.scheduler.tracker_mut().active[0].blocked_by[0] = prerequisite("Closed", "canceled");
+    sim.poll().await;
+    sim.poll().await;
+    assert_eq!(sim.launches(), 1, "the queued retry must recheck blockers");
+    let expected_reads = vec![vec!["COE-30".to_owned()]];
+    assert_eq!(sim.scheduler.tracker().detail_requests, expected_reads);
+
+    sim.restart(true);
+    sim.run_minutes(2).await;
+    assert_eq!(
+        sim.launches(),
+        1,
+        "a stale retry cannot bypass cancellation"
+    );
+    assert_eq!(
+        sim.scheduler.tracker().detail_requests,
+        expected_reads,
+        "a known blocker needs no repeated reads"
+    );
+    assert_eq!(
+        sim.scheduler.snapshot(ts(sim.now)).dispatch_reasons["lin-30"],
+        "Waiting for dependency completion"
+    );
+
+    sim.restart(false);
+    let worker_id = WorkerId::new("worker-live").expect("worker id");
+    let record = recovered_record(Some(&worker_id), false);
+    let workspace = sim.scheduler.workspace_mut();
+    workspace
+        .records
+        .insert("lin-30".to_owned(), record.workspace.clone());
+    workspace.recoveries.push(record);
+    sim.poll().await;
+    assert_eq!(sim.launches(), 1, "recovery must not start another turn");
+    assert!(!sim.scheduler.worker().interrupts.is_empty());
+
+    sim.scheduler.tracker_mut().active[0].blocked_by[0] = prerequisite("Shipped", "completed");
+    sim.run_minutes(1).await;
+    assert!(sim.launches() > 1);
 }
 
 #[tokio::test]

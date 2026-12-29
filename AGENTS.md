@@ -6,6 +6,42 @@ Build OpenSymphony as a Rust implementation of the Symphony service specificatio
 
 This repository is an orchestrator. It is not a chat app, not a general workflow engine, and not a thin wrapper around OpenHands.
 
+## Explaining work
+
+Write for a junior developer turning prototypes into production code. Keep explanations short and use plain English. Define unfamiliar terms when they first matter.
+
+- Start with what the user will see and why it matters. Use an example from the product when helpful.
+- When a decision is needed, recommend an option, explain its main trade-off and say who needs to decide.
+- When reporting results, say what you actually tested, what happened and what remains unverified. Show how to check the result and explain any remaining risk.
+
+## Planning a product from prototypes
+
+- Start with the repositories the developer supplies. Discover user paths across them before asking the developer to choose a stack or write a brief. Distinguish what you ran, what you found in code and what you inferred. Flag gaps and conflicting evidence.
+- Size the work using the ticket rules below before generating or revising the walkthrough. The developer approves a journey. Codex proposes the ticket boundaries and dependencies.
+- Give each path a stable ID. Generate a local HTML walkthrough with the steps, sources, proposed changes, tests, open questions and a feedback box under each path. Let the developer copy one planning prompt containing the product, draft revision and comments by path ID.
+- Treat pasted feedback as proposed edits only. Check it against the current draft. Flag outdated or ambiguous comments, preserve unrelated decisions and rebuild the HTML with a new revision and a change summary. Keep ticket publication and execution behind separate, explicit approval of a named journey and revision.
+- Use [the Mac trial model policy](trial/model-policy.yaml) for the disposable trial. Use **Strong** with high effort for discovery, stack choices, conflicting evidence, independent verification and changes affecting several paths, permissions or data integrity. Use **Standard** with medium effort for clear, isolated changes. Rebuild HTML without a model call where possible. Record usage. The trial starts without a model allowlist or AI spending cap. Respect any configured limits and stop if a required profile is unavailable.
+- Use [the isolated launcher](trial/portable/README.md) for the Mac trial. Keep workflow changes separate from product tickets. Test the running journey against the approved plan in a fresh session. Record expected and observed results, test counts, skipped checks and an exact version. Missing, empty or stale evidence blocks completion. Compare the owner's time spent finding and explaining mistakes with similar work done directly in Codex.
+
+### Size product tickets before review
+
+Use **Strong with high reasoning effort** for ticket planning (`decompose_tickets`). Use the fewest tickets that each deliver one observable outcome a worker can reasonably build and prove in its allowed run. There is no target count. Apply Ponytail twice.
+
+1. **Simplify the journey.** Check what already works in the supplied version. Reuse existing code and platform features. Remove speculative work. Expose missing prerequisites and their cost. Never drop agreed behaviour or safety checks to fit a ticket.
+2. **Challenge the breakdown.** Split distinct outcomes, unrelated risks, work that cannot reasonably fit one run or failures that would be hard to isolate. Merge pieces that need each other to demonstrate anything or add a handoff without a useful result. A screen, server and database change can belong together. Keep tests, authorisation, data protection, accessible interaction, error handling and recovery with the behaviour they protect. A fresh reviewer verifies each result and the combined journey as conditions of completion.
+
+In the HTML show the count, scope of this run and the reason for each dependency. Link only genuine prerequisites. List order alone creates no dependency. Give each proposed ticket a stable ID and answer these questions in plain English.
+
+1. What will work, starting from which verified inputs?
+2. How can someone demonstrate it before a later ticket exists?
+3. What becomes harder to prove or diagnose if we combine it with its neighbour?
+4. Why keep its parts together, and why should they fit a single run?
+5. What might break, and which check would catch it?
+
+Check all agreed paths and failure cases have an owner and an expected result. Redraw weak boundaries before review. Recheck before publication. Hold affected work if prerequisites, scope or evidence are unclear. Only verified prerequisite results present in the starting version count. Cancellation never unlocks a successor. Revise the plan for approval if a split changes the approved work.
+
+After each journey record rework, runs that could not finish, tickets that needed later work to be testable, needless dependencies and time spent waiting. Compare owner diagnosis minutes and send-backs with direct Codex work. Use these results to improve the next breakdown.
+
 ## Authority order
 
 When sources disagree, use this order:

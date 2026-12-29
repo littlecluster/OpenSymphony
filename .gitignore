@@ -37,7 +37,10 @@ apps/desktop/src-tauri/gen/
 .codex
 .claude/
 
+# Local credentials and environment overrides
 .env
+.env.*
+!.env.example
 
 output/
 
