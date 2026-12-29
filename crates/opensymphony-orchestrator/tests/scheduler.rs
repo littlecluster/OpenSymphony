@@ -644,6 +644,7 @@ struct FakeWorkspace {
     ensure_results: VecDeque<Result<(), FakeError>>,
     persist_retry_pending_results: VecDeque<Result<(), FakeError>>,
     persisted_interrupt_reasons: Vec<HarnessInterruptReason>,
+    persisted_cancellations: Vec<WorkerId>,
     persist_interrupt_results: VecDeque<Result<(), FakeError>>,
     retain_failed: bool,
     durable_state: Option<serde_json::Value>,
@@ -986,6 +987,15 @@ impl WorkspaceBackend for FakeWorkspace {
             result?;
         }
         self.persisted_interrupt_reasons.push(reason);
+        Ok(())
+    }
+
+    async fn persist_recovered_cancellation(
+        &mut self,
+        _workspace: &WorkspaceRecord,
+        worker_id: &WorkerId,
+    ) -> Result<(), Self::Error> {
+        self.persisted_cancellations.push(worker_id.clone());
         Ok(())
     }
 
@@ -12616,9 +12626,48 @@ async fn discovery_cancellation_overrides_cached_dispatch_but_allows_independent
 }
 
 #[tokio::test]
+async fn blocked_recovery_stays_stopped_on_a_second_restart() {
+    for harness in ["openhands_agent_server", "codex_app_server"] {
+        for cancel in [false, true] {
+            let mut sim = WaitSim::new("In Progress");
+            let worker = WorkerId::new("worker-before-restart").expect("worker id");
+            let mut record = recovered_record(Some(&worker), false);
+            record.harness_kind = Some(harness.into());
+            record.interrupt_reason = cancel.then_some(HarnessInterruptReason::OperatorCancel);
+            sim.scheduler.tracker_mut().active[0].blocked_by =
+                vec![prerequisite("Closed", "canceled")];
+            sim.scheduler
+                .workspace_mut()
+                .recoveries
+                .push(record.clone());
+            sim.poll().await;
+            let saved = sim.scheduler.workspace();
+            if cancel {
+                assert_eq!(saved.persisted_cancellations, [worker]);
+                assert_eq!(saved.persisted_retry_pending, 0);
+                record.cancelled_run = true;
+                record.completed_run = true;
+            } else {
+                assert!(saved.persisted_cancellations.is_empty());
+                assert_eq!(saved.persisted_retry_pending, 1);
+                record.pending_retry = true;
+            }
+            record.had_in_flight_run = false;
+            record.recovered_run = None;
+            sim.restart(false);
+            sim.scheduler.workspace_mut().recoveries.push(record);
+            sim.scheduler.tracker_mut().active[0].blocked_by.clear();
+            sim.poll().await;
+            assert_eq!(sim.launches(), usize::from(!cancel));
+            assert!(sim.scheduler.worker().interrupts.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn blocked_recovery_retains_the_retry_budget() {
     for harness in ["openhands_agent_server", "codex_app_server"] {
-        for limit in [1, 2] {
+        for (consumed, limit) in [(0, 0), (0, 1), (1, 1), (1, 2)] {
             let mut sim = WaitSim::new("In Progress");
             sim.config.max_retry_attempts = Some(limit);
             sim.restart(false);
@@ -12627,12 +12676,12 @@ async fn blocked_recovery_retains_the_retry_budget() {
             let worker = WorkerId::new("worker-retry").expect("worker id");
             let mut record = recovered_record(Some(&worker), false);
             record.harness_kind = Some(harness.into());
-            record.normal_retry_count = 1;
+            record.normal_retry_count = consumed;
             record
                 .recovered_run
                 .as_mut()
                 .expect("run")
-                .normal_retry_count = 1;
+                .normal_retry_count = consumed;
             let workspace = sim.scheduler.workspace_mut();
             workspace
                 .records
@@ -12645,8 +12694,8 @@ async fn blocked_recovery_retains_the_retry_budget() {
             let first = sim.scheduler.worker().launches.first();
             assert_eq!(
                 first.map(|l| l.run.normal_retry_count),
-                (limit == 2).then_some(2),
-                "{harness}, limit {limit}"
+                (consumed < limit).then_some(consumed + 1),
+                "{harness}, consumed {consumed}, limit {limit}"
             );
         }
     }

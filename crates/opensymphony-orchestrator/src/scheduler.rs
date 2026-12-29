@@ -825,6 +825,14 @@ pub trait WorkspaceBackend {
         Ok(())
     }
 
+    async fn persist_recovered_cancellation(
+        &mut self,
+        _workspace: &WorkspaceRecord,
+        _worker_id: &WorkerId,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     fn retain_failed_workspaces(&self) -> bool {
         false
     }
@@ -6113,20 +6121,15 @@ where
         if blocked {
             warn!(issue_id = %issue_id, "not reattaching a recovered worker to a blocked issue");
             if !self.worker.recovered_run_may_be_live(record) {
-                if interrupt_reason == Some(HarnessInterruptReason::OperatorCancel) {
-                    self.insert_execution(
-                        issue_id.clone(),
-                        current_execution.release(observed_at, ReleaseReason::Cancelled, None)?,
-                    );
-                } else if recovered_run.normal_retry_count > 0 {
-                    self.recover_interrupted_retry(
-                        current_execution.issue(),
+                return self
+                    .finish_blocked_recovery(
+                        current_execution,
+                        &recovered_run.worker_id,
                         recovered_run.normal_retry_count,
+                        interrupt_reason,
                         observed_at,
                     )
-                    .await?;
-                }
-                return Ok(());
+                    .await;
             }
         }
         let recovered_binding = recovered_run
@@ -6431,26 +6434,56 @@ where
             )
             .await?
         {
-            let cancelled = execution
-                .interrupt()
-                .is_some_and(|i| i.command.reason == HarnessInterruptReason::OperatorCancel);
-            execution = if cancelled {
-                execution.release(observed_at, ReleaseReason::Cancelled, None)?
-            } else {
-                execution
-                    .release(observed_at, ReleaseReason::TrackerInactive, None)?
-                    .reopen(observed_at)?
-            };
-            if !cancelled && run.normal_retry_count > 0 {
-                let issue = execution.issue().clone();
-                self.insert_execution(issue_id.clone(), execution);
-                return self
-                    .recover_interrupted_retry(&issue, run.normal_retry_count, observed_at)
-                    .await;
-            }
+            let reason = execution.interrupt().map(|i| i.command.reason);
+            return self
+                .finish_blocked_recovery(
+                    execution,
+                    &run.worker_id,
+                    run.normal_retry_count,
+                    reason,
+                    observed_at,
+                )
+                .await;
         }
         self.insert_execution(issue_id.clone(), execution);
         Ok(())
+    }
+
+    // Replace the in-flight marker only after the old turn is known to have
+    // stopped. A second restart must never reattach that turn.
+    async fn finish_blocked_recovery(
+        &mut self,
+        mut execution: IssueExecution,
+        worker_id: &WorkerId,
+        consumed: u32,
+        reason: Option<HarnessInterruptReason>,
+        observed_at: TimestampMs,
+    ) -> Result<(), SchedulerError> {
+        let issue_id = execution.issue().id.clone();
+        if reason == Some(HarnessInterruptReason::OperatorCancel) {
+            let workspace = execution.workspace().expect("recovered workspace");
+            self.workspace
+                .persist_recovered_cancellation(workspace, worker_id)
+                .await
+                .map_err(|error| SchedulerError::Workspace {
+                    detail: error.to_string(),
+                })?;
+            self.insert_execution(
+                issue_id,
+                execution.release(observed_at, ReleaseReason::Cancelled, None)?,
+            );
+            return Ok(());
+        }
+        if execution.current_run().is_some() {
+            execution = execution
+                .release(observed_at, ReleaseReason::TrackerInactive, None)?
+                .reopen(observed_at)?;
+        }
+        let issue = execution.issue().clone();
+        self.insert_execution(issue_id.clone(), execution);
+        self.recover_interrupted_retry(&issue, consumed, observed_at)
+            .await?;
+        self.persist_retry_if_queued(&issue_id).await
     }
 
     async fn retry_recovered_interrupt(

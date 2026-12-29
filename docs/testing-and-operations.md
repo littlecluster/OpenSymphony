@@ -145,7 +145,11 @@ Current implementation:
   tracker refresh, retry and restart, including custom state names.
 - `cargo test --locked --test scheduler blocked_recovery_` simulates
   two stop timeouts with stall detection on and off. Recovery sends one
-  stop per poll, preserves cancellations and retains spent retry attempts.
+  stop per poll, preserves cancellations and enforces the remaining retry
+  allowance, including a limit of zero on an interrupted first run. A second
+  restart with the blocker removed must respect the saved decision.
+- `cargo test --locked --lib recover_workspaces_preserves_confirmed_operator_cancellation`
+  checks the saved cancellation through the CLI workspace reader.
 - `cargo test --locked --test scheduler cached_dispatch` checks that a newly
   cancelled link, a missing detail response or a rate limit prevents a worker
   starting between discovery passes. It also checks that completing the

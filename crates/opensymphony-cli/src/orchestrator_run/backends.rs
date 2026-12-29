@@ -5054,6 +5054,31 @@ impl RuntimeWorkspaceBackend {
 }
 
 impl RuntimeWorkspaceBackend {
+    async fn managed_run(
+        &self,
+        workspace: &crate::opensymphony_domain::WorkspaceRecord,
+    ) -> Result<(WorkspaceHandle, RunManifest), CliWorkspaceError> {
+        let Some((handle, _)) = self
+            .manager
+            .list_all_workspaces()
+            .await?
+            .into_iter()
+            .find(|(handle, _)| handle.workspace_path() == workspace.path)
+        else {
+            return Err(CliWorkspaceError::Workspace(WorkspaceError::ReadManifest {
+                path: workspace.path.join(".opensymphony/run.json"),
+                source: io::Error::new(io::ErrorKind::NotFound, "workspace is not managed"),
+            }));
+        };
+        let Some(manifest) = self.manager.load_run_manifest(&handle).await? else {
+            return Err(CliWorkspaceError::Workspace(WorkspaceError::ReadManifest {
+                path: handle.run_manifest_path(),
+                source: io::Error::new(io::ErrorKind::NotFound, "run manifest is missing"),
+            }));
+        };
+        Ok((handle, manifest))
+    }
+
     async fn cleanup_workspace_with_policy(
         &mut self,
         workspace: &crate::opensymphony_domain::WorkspaceRecord,
@@ -5486,18 +5511,28 @@ impl WorkspaceBackend for RuntimeWorkspaceBackend {
             let conversation_manifest =
                 recovered_conversation_manifest(&self.manager, &handle, run_manifest.as_mut())
                     .await?;
-            had_in_flight_run |= conversation_manifest.as_ref().is_some_and(|m| {
-                m.transport_target.as_deref() == Some(acp::KIND)
-                    && matches!(
-                        m.last_execution_status.as_deref(),
-                        Some("submitted" | "uncertain")
-                    )
+            // An ACP conversation may still say submitted after its process
+            // stopped. Only a confirmed operator cancellation overrides it.
+            let confirmed_cancel = run_manifest.as_ref().is_some_and(|run| {
+                run.status == RunStatus::Cancelled
+                    && run.harness_stopped
+                    && run.interrupt_reason.as_deref()
+                        == Some(HarnessInterruptReason::OperatorCancel.as_str())
             });
+            had_in_flight_run |= !confirmed_cancel
+                && conversation_manifest.as_ref().is_some_and(|m| {
+                    m.transport_target.as_deref() == Some(acp::KIND)
+                        && matches!(
+                            m.last_execution_status.as_deref(),
+                            Some("submitted" | "uncertain")
+                        )
+                });
             let harness_kind = conversation_manifest
                 .as_ref()
                 .map(recovered_harness_kind_from_manifest);
             let recovered_run = run_manifest
                 .as_ref()
+                .filter(|_| had_in_flight_run)
                 .filter(|run| {
                     recoverable_run_manifest(
                         run,
@@ -5562,7 +5597,7 @@ impl WorkspaceBackend for RuntimeWorkspaceBackend {
                     .as_ref()
                     .and_then(|run| run.interrupt_reason.as_deref())
                     .and_then(interrupt_reason_from_manifest),
-                recovered_run: had_in_flight_run.then_some(recovered_run).flatten(),
+                recovered_run,
             });
         }
         Ok(recoveries)
@@ -6015,27 +6050,43 @@ impl WorkspaceBackend for RuntimeWorkspaceBackend {
         workspace: &crate::opensymphony_domain::WorkspaceRecord,
         reason: HarnessInterruptReason,
     ) -> Result<(), Self::Error> {
-        let Some((handle, _)) = self
-            .manager
-            .list_all_workspaces()
-            .await?
-            .into_iter()
-            .find(|(handle, _)| handle.workspace_path() == workspace.path)
-        else {
-            return Err(CliWorkspaceError::Workspace(WorkspaceError::ReadManifest {
-                path: workspace.path.join(".opensymphony/run.json"),
-                source: io::Error::new(io::ErrorKind::NotFound, "workspace is not managed"),
-            }));
-        };
-        let Some(mut manifest) = self.manager.load_run_manifest(&handle).await? else {
-            return Err(CliWorkspaceError::Workspace(WorkspaceError::ReadManifest {
-                path: workspace.path.join(".opensymphony/run.json"),
-                source: io::Error::new(io::ErrorKind::NotFound, "run manifest is missing"),
-            }));
-        };
+        let (handle, mut manifest) = self.managed_run(workspace).await?;
         manifest.interrupt_reason = Some(reason.as_str().to_owned());
         manifest.updated_at = chrono::Utc::now();
         self.manager.write_run_manifest(&handle, &manifest).await?;
+        Ok(())
+    }
+
+    async fn persist_recovered_cancellation(
+        &mut self,
+        workspace: &crate::opensymphony_domain::WorkspaceRecord,
+        worker_id: &crate::opensymphony_domain::WorkerId,
+    ) -> Result<(), Self::Error> {
+        let (handle, mut run) = self.managed_run(workspace).await?;
+        if handle.workspace_key() != workspace.workspace_key.as_str()
+            || run.issue_id != handle.issue_id()
+            || run.identifier != handle.identifier()
+            || run.sanitized_workspace_key != handle.workspace_key()
+            || run.workspace_path != workspace.path
+            || recovered_worker_id(&run) != worker_id.as_str()
+            || run.interrupt_reason.as_deref()
+                != Some(HarnessInterruptReason::OperatorCancel.as_str())
+            || matches!(
+                run.status,
+                RunStatus::Succeeded | RunStatus::PreparationFailed
+            )
+        {
+            return Err(CliWorkspaceError::ConversationLifecycle(
+                "recovered cancellation does not match the managed run".into(),
+            ));
+        }
+        // The worker has already stopped. Do not replay after_run hooks.
+        run.status = RunStatus::Cancelled;
+        run.status_detail = Some("Operator cancellation confirmed during recovery".into());
+        run.harness_stopped = true;
+        run.pending_retry = false;
+        run.updated_at = chrono::Utc::now();
+        self.manager.write_run_manifest(&handle, &run).await?;
         Ok(())
     }
 
@@ -6579,16 +6630,17 @@ fn recoverable_run_manifest(
             }))
 }
 
+fn recovered_worker_id(run: &RunManifest) -> &str {
+    run.run_id.strip_prefix("run-").unwrap_or(&run.run_id)
+}
+
 fn recovered_run_from_manifests(
     run_manifest: Option<&RunManifest>,
     conversation_manifest: Option<&IssueConversationManifest>,
 ) -> Option<RecoveredRun> {
     let run_manifest = run_manifest?;
     let conversation_manifest = conversation_manifest?;
-    let worker_id = run_manifest
-        .run_id
-        .strip_prefix("run-")
-        .unwrap_or(run_manifest.run_id.as_str());
+    let worker_id = recovered_worker_id(run_manifest);
     let worker_id = match crate::opensymphony_domain::WorkerId::new(worker_id.to_string()) {
         Ok(worker_id) => worker_id,
         Err(error) => {
@@ -17144,6 +17196,79 @@ mod tests {
             RuntimeStreamState::Closed
         );
         assert_eq!(recovered.workspace.path, ensured.handle.workspace_path());
+    }
+
+    #[tokio::test]
+    async fn recover_workspaces_preserves_confirmed_operator_cancellation() {
+        for (harness, run_id) in [
+            (OPENHANDS_AGENT_SERVER_KIND, "run-recovered"),
+            (CODEX_APP_SERVER_KIND, "recovered"),
+            (acp::KIND, "run-recovered"),
+        ] {
+            let temp = TempDir::new().expect("tempdir");
+            let workflow = sample_workflow(temp.path(), &temp.path().join("workspaces"));
+            let manager = Arc::new(
+                WorkspaceManager::new(build_workspace_manager_config(&workflow)).expect("manager"),
+            );
+            let issue = sample_issue();
+            let handle = manager
+                .ensure(&issue_descriptor(&issue))
+                .await
+                .expect("workspace")
+                .handle;
+            let mut run = RunManifest::new(&handle, &RunDescriptor::new(run_id, 1));
+            run.status = if harness == acp::KIND {
+                RunStatus::Failed
+            } else {
+                RunStatus::Running
+            };
+            run.interrupt_reason = Some(HarnessInterruptReason::OperatorCancel.as_str().into());
+            manager
+                .write_run_manifest(&handle, &run)
+                .await
+                .expect("run");
+            let mut conversation = sample_conversation_manifest("conv-recovered");
+            conversation.issue_id = issue.id;
+            conversation.identifier = issue.identifier;
+            conversation.transport_target = Some(harness.into());
+            conversation.last_execution_status = Some("uncertain".into());
+            manager
+                .write_json_artifact(&handle, &handle.conversation_manifest_path(), &conversation)
+                .await
+                .expect("conversation");
+
+            let mut backend = RuntimeWorkspaceBackend::new(manager.clone(), &workflow);
+            let before = &backend.recover_workspaces().await.expect("first recovery")[0];
+            let worker = &before.recovered_run.as_ref().expect("active run").worker_id;
+            backend
+                .persist_recovered_cancellation(
+                    &before.workspace,
+                    &WorkerId::new("other").expect("id"),
+                )
+                .await
+                .expect_err("a different worker must not be cancelled");
+            assert_eq!(
+                manager.load_run_manifest(&handle).await.expect("run"),
+                Some(run)
+            );
+            backend
+                .persist_recovered_cancellation(&before.workspace, worker)
+                .await
+                .expect("confirmed cancellation");
+
+            let mut restarted = RuntimeWorkspaceBackend::new(manager, &workflow);
+            let after = &restarted
+                .recover_workspaces()
+                .await
+                .expect("second recovery")[0];
+            assert!(after.cancelled_run && after.completed_run);
+            assert!(!after.had_in_flight_run && !after.pending_retry);
+            assert!(after.recovered_run.is_none());
+            assert_eq!(
+                after.interrupt_reason,
+                Some(HarnessInterruptReason::OperatorCancel)
+            );
+        }
     }
 
     #[tokio::test]

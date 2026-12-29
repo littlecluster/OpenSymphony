@@ -462,7 +462,9 @@ Operational implications:
   occupied until the service confirms it has stopped. A timeout triggers
   another stop request on the next poll. An operator cancellation stays
   in effect even if the prerequisite is later completed. Restarting does
-  not reset the retry allowance for an interrupted retry.
+  not reset the retry allowance. After a confirmed stop the scheduler
+  saves the cancellation or next retry so a second restart can recover
+  the decision without attaching the previous run.
 - `opensymphony run` keeps its local worker/snapshot tick every 5s, while
   Linear reads use cheaper internal cadences: running state every 30s,
   dispatch discovery every 60s, terminal cleanup every 5 minutes, and full
