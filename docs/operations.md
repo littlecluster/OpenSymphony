@@ -458,6 +458,10 @@ Operational implications:
 - For “Waiting for dependency completion”, check each Linear blocker. A
   cancelled prerequisite still blocks dispatch and retries. Complete the
   missing work or revise the dependency with the owner's approval.
+  If a blocked worker may still be running after restart, its slot stays
+  occupied until the service confirms it has stopped. A timeout triggers
+  another stop request on the next poll. An operator cancellation stays
+  in effect even if the prerequisite is later completed.
 - `opensymphony run` keeps its local worker/snapshot tick every 5s, while
   Linear reads use cheaper internal cadences: running state every 30s,
   dispatch discovery every 60s, terminal cleanup every 5 minutes, and full

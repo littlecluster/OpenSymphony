@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const checker = fileURLToPath(new URL('check-plan.mjs', import.meta.url));
 
-function check(t, expected, actual) {
+function check(t, expected, actual, { swapTickets = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'plan-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const rows = ['T-1', 'T-10', 'T-20'].map((id, i) => ({
@@ -29,6 +29,11 @@ Starting point for the test is a blank list.\n`;
   }).join('\n');
   if (actual === null) delete rows[2].work;
   else rows[2].work.requires = actual;
+  if (swapTickets) {
+    const [first, second] = rows;
+    [first.title, second.title] = [second.title, first.title];
+    [first.work.id, second.work.id] = [second.work.id, first.work.id];
+  }
   const hash = createHash('sha256').update(plan).digest('hex');
   writeFileSync(join(dir, 'plan.md'), plan);
   writeFileSync(join(dir, 'review.html'), `<span id="revision">1</span>
@@ -42,6 +47,12 @@ test('accepts both prerequisites in full', t => {
   const result = check(t, ['T-1', 'T-10'], ['T-1', 'T-10']);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /3 tickets checked/);
+});
+
+test('rejects ticket titles and IDs swapped between independent sections', t => {
+  const result = check(t, ['T-1', 'T-10'], ['T-1', 'T-10'], { swapTickets: true });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /mismatched or duplicate ticket ID/);
 });
 
 for (const [reason, expected, actual] of [

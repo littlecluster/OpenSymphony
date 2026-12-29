@@ -38,7 +38,7 @@ its own control directory and does not require that wizard.
 ```sh
 cargo build --locked --bin opensymphony
 trial/mac profile decompose_tickets
-node --test trial/check-plan.test.mjs
+node --test trial/check-plan.test.mjs trial/booking-review/checkout.test.cjs
 trial/check-linked
 ```
 
@@ -97,6 +97,9 @@ For the optional booking example, follow the [review instructions](../booking-re
 Run `node trial/receipt-tests.cjs DETACHED_CHECKOUT FULL_COMMIT_ID` against
 the same clean copy and exact commit. Both arguments are required on a
 fresh Mac because the no-argument shortcut reads earlier local trial results.
+Both reviewers refuse checkouts with hidden Git index changes. Use a fresh
+detached checkout of the intended commit if a file has been marked
+`skip-worktree` or `assume-unchanged`.
 
 ## 3. Verify access separately
 

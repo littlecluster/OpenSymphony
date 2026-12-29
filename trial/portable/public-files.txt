@@ -15,6 +15,7 @@ docs/testing-and-operations.md
 trial/WORKFLOW.md
 trial/booking-review/README.md
 trial/booking-review/acceptance.cjs
+trial/booking-review/checkout.test.cjs
 trial/booking-review/fixture-check.py
 trial/check-linked
 trial/check-plan.mjs

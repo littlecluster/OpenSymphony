@@ -12432,6 +12432,89 @@ async fn cached_dispatch_rechecks_completion_when_a_retry_becomes_due() {
     );
 }
 
+async fn scheduler_at_capacity(
+    blockers: Vec<TrackerIssueBlocker>,
+) -> Scheduler<FakeTracker, FakeWorkspace, FakeWorker> {
+    let mut busy = tracker_issue("lin-28", "COE-28", "In Progress", 0);
+    busy.project_id = Some("ours".into());
+    let mut queued = tracker_issue("lin-30", "COE-30", "In Progress", 1);
+    queued.project_id = Some("ours".into());
+    queued.blocked_by = blockers;
+    let tracker = FakeTracker {
+        active: vec![busy, queued],
+        ..Default::default()
+    };
+    let mut config = scheduler_config();
+    config.max_concurrent_agents = 1;
+    config.stall_timeout_ms = None;
+    config.tracker_project_id = Some("ours".into());
+    let mut scheduler = Scheduler::new(
+        tracker,
+        FakeWorkspace::default(),
+        FakeWorker::default(),
+        config,
+    );
+    scheduler.tick(ts(100)).await.expect("fill the only slot");
+    scheduler
+}
+
+#[tokio::test]
+async fn cached_dispatch_remembers_cleared_links_even_at_full_capacity() {
+    for cleared in [vec![prerequisite("Shipped", "completed")], vec![]] {
+        let mut scheduler = scheduler_at_capacity(vec![prerequisite("Canceled", "canceled")]).await;
+        scheduler.tracker_mut().active[1].blocked_by = cleared;
+        scheduler
+            .tick(ts(60_100))
+            .await
+            .expect("discover cleared links");
+        assert!(scheduler.tracker().detail_requests.is_empty());
+
+        scheduler.tracker_mut().states.insert(
+            "lin-28".into(),
+            tracker_state_snapshot("lin-28", "COE-28", "Backlog", "backlog", 90_100),
+        );
+        scheduler.tick(ts(90_100)).await.expect("free the slot");
+        assert_eq!(scheduler.tracker().summary_requests, 1);
+        assert_eq!(scheduler.tracker().detail_requests, vec![vec!["COE-30"]]);
+        assert_eq!(scheduler.workspace().ensured, vec!["COE-28", "COE-30"]);
+    }
+}
+
+#[tokio::test]
+async fn cached_dispatch_defers_inactive_and_out_of_project_issues_until_rediscovery() {
+    for (state, project) in [("Backlog", "ours"), ("In Progress", "other")] {
+        let mut scheduler = scheduler_at_capacity(vec![]).await;
+        let tracker = scheduler.tracker_mut();
+        let queued = tracker.active[1].clone();
+        tracker.active.clear();
+        tracker.states.insert(
+            "lin-28".into(),
+            tracker_state_snapshot("lin-28", "COE-28", "Backlog", "backlog", 30_100),
+        );
+        let mut moved = tracker_issue("lin-30", "COE-30", state, 1);
+        moved.project_id = Some(project.into());
+        tracker.detail_issues = Some(vec![moved]);
+        scheduler.tick(ts(30_100)).await.expect("free the slot");
+        scheduler.tick(ts(35_100)).await.expect("idle tick");
+        scheduler.tick(ts(60_100)).await.expect("empty discovery");
+        scheduler
+            .tick(ts(65_100))
+            .await
+            .expect("still out of scope");
+        assert_eq!(scheduler.tracker().detail_requests, vec![vec!["COE-30"]]);
+        assert_eq!(scheduler.workspace().ensured, vec!["COE-28"]);
+
+        let tracker = scheduler.tracker_mut();
+        tracker.detail_issues = None;
+        tracker.active.push(queued);
+        scheduler
+            .tick(ts(120_100))
+            .await
+            .expect("rediscover the issue");
+        assert_eq!(scheduler.workspace().ensured, vec!["COE-28", "COE-30"]);
+    }
+}
+
 #[tokio::test]
 async fn cached_dispatch_waits_for_current_details_after_a_failed_read() {
     let mut sim = WaitSim::new("Human Review");
@@ -12471,6 +12554,49 @@ async fn discovery_cancellation_overrides_cached_dispatch_but_allows_independent
     sim.now += MINUTE_MS;
     sim.poll().await;
     assert_eq!(sim.scheduler.workspace().ensured, vec!["COE-31"]);
+}
+
+#[tokio::test]
+async fn blocked_recovery_retries_stops_and_respects_operator_cancel() {
+    for cancelled in [false, true] {
+        let mut sim = WaitSim::new("In Progress");
+        sim.scheduler.tracker_mut().active[0].blocked_by = vec![prerequisite("Closed", "canceled")];
+        let worker_id = WorkerId::new("worker-live").expect("worker id");
+        let mut record = recovered_record(Some(&worker_id), false);
+        let reason = if cancelled {
+            record.interrupt_reason = Some(HarnessInterruptReason::OperatorCancel);
+            HarnessInterruptReason::OperatorCancel
+        } else {
+            HarnessInterruptReason::SchedulerAbort
+        };
+        let workspace = sim.scheduler.workspace_mut();
+        workspace
+            .records
+            .insert("lin-30".into(), record.workspace.clone());
+        workspace.recoveries.push(record);
+        sim.scheduler.worker_mut().interrupt_results.push_back(Ok(
+            WorkerInterruptAcknowledgement {
+                accepted: false,
+                detail: None,
+                timed_out: true,
+            },
+        ));
+        sim.poll().await;
+        assert_eq!(sim.scheduler.worker().interrupts.len(), 1);
+        assert_eq!(sim.scheduler.worker().interrupts[0].reason, reason);
+        assert_eq!(sim.launches(), 0);
+        sim.scheduler.tracker_mut().active[0].blocked_by.clear();
+        sim.poll().await;
+        assert_eq!(sim.scheduler.worker().interrupts.len(), 2);
+        assert_eq!(sim.scheduler.worker().interrupts[1].reason, reason);
+        assert_eq!(
+            sim.scheduler.workspace().persisted_interrupt_reasons.last(),
+            Some(&reason)
+        );
+        sim.run_minutes(2).await;
+        assert_eq!(sim.launches() > 0, !cancelled);
+        assert_eq!(sim.scheduler.worker().interrupts.len(), 2);
+    }
 }
 
 #[tokio::test]

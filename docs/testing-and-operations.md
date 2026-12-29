@@ -143,6 +143,9 @@ Current implementation:
 - `cargo test --locked --lib --test scheduler canceled_blocker` checks that
   cancelling an explicit prerequisite keeps dependent work blocked across
   tracker refresh, retry and restart, including custom state names.
+- `cargo test --locked --test scheduler blocked_recovery_retries_stops`
+  simulates a stop timeout with stall detection disabled. Recovery retries
+  the stop and keeps operator-cancelled work from starting again.
 - `cargo test --locked --test scheduler cached_dispatch` checks that a newly
   cancelled link, a missing detail response or a rate limit prevents a worker
   starting between discovery passes. It also checks that completing the

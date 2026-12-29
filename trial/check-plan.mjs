@@ -22,6 +22,8 @@ const ids = sections.map(s => s.id);
 assert.equal(new Set(ids).size, ids.length, 'Duplicate section ID.');
 assert.deepEqual(ids, parts.map(m => m[1]), 'Section IDs differ.');
 const source = new Map(parts.map(([, id, text]) => [id, text]));
+const headings = new Map([...plan.matchAll(/^## ([^\n]+)\n+<!-- section: ([\w-]+) -->$/gm)]
+  .map(([, title, section]) => [section, title]));
 
 // Show prerequisites before their dependants so a cycle or a missing ID fails here.
 const seen = new Set();
@@ -33,7 +35,7 @@ for (const { id: section, title, work, lead, proof } of sections) {
     continue;
   }
   const { id, requires, inputs, merge, keep, risk } = work;
-  assert(id && !seen.has(id) && title.startsWith(id + ' · ') && plan.includes('## ' + title + '\n'),
+  assert(id && !seen.has(id) && title.startsWith(id + ' · ') && headings.get(section) === title,
     `Missing, mismatched or duplicate ticket ID: ${id}`);
   assert(Array.isArray(requires) && new Set(requires).size === requires.length && requires.every(ref => seen.has(ref)),
     `${id} needs an earlier ticket for each prerequisite.`);

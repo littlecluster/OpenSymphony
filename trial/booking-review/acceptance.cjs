@@ -52,6 +52,9 @@ function check(value,msg){if(!value)throw new Error(msg)}
 function before(){
   check(git('rev-parse','--show-toplevel')===source && git('rev-parse','HEAD')===sha && git('rev-parse','--abbrev-ref','HEAD')==='HEAD' &&
     !git('status','--porcelain','--untracked-files=all','--ignored'),'Review checkout must match clean detached requested commit, no extra files');
+  // Only H is a normal tracked file. S and lowercase tags can hide edits from git status.
+  check(git('ls-files','-v','-z').split('\0').every(entry=>!entry||entry.startsWith('H ')),
+    'Possible hidden changes. Review a fresh checkout without skip-worktree or assume-unchanged.');
   check(digest(plan)===report.planSHA256 && digest(__filename)===report.harnessSHA256 &&
     digest(helper)===report.fixtureHelperSHA256,'Plan or review scripts changed');
 }

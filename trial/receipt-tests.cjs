@@ -39,6 +39,9 @@ function verifyCheckout({ dir, commit }) {
   assert.equal(git('rev-parse', 'HEAD'), commit);
   assert.equal(git('rev-parse', '--abbrev-ref', 'HEAD'), 'HEAD', 'Use a detached review copy');
   assert.equal(git('status', '--porcelain', '--ignored', '--untracked-files=all'), '', 'Dirty review copy');
+  // Only H is a normal tracked file. S and lowercase tags can hide edits from git status.
+  assert(git('ls-files', '-v', '-z').split('\0').every(entry => !entry || entry.startsWith('H ')),
+    'Possible hidden changes. Review a fresh checkout without skip-worktree or assume-unchanged.');
 }
 
 let browser;
