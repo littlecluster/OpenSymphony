@@ -8627,7 +8627,11 @@ async fn blocked_recovery_keeps_a_cancellation_when_the_repository_changes() {
         record.interrupt_reason = Some(HarnessInterruptReason::OperatorCancel);
         let routing = repository_routing();
         let old = routing.resolve(&["repo:one".into()], Some("project-id"), None, false);
-        record.recovered_run.as_mut().unwrap().repository_binding = old.resolved_binding().cloned();
+        record
+            .recovered_run
+            .as_mut()
+            .expect("in-flight run")
+            .repository_binding = old.resolved_binding().cloned();
         record.issue.repository_binding = Some(old);
         let mut issue = tracker_issue("lin-30", "COE-30", "In Progress", 0);
         issue.project_id = Some("project-id".into());
