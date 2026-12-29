@@ -468,7 +468,9 @@ Operational implications:
   write holds dispatch until the next successful save, even at startup.
   Check that the workspace is writable if the warning repeats. A stopped
   parent can retry once the blocker completes and a full refresh confirms
-  the child links.
+  the child links. If a parent stop or retry limit cannot be saved, the
+  scheduler keeps the workspace for the next save. Changing a ticket's
+  repository does not override an operator cancellation.
 - `opensymphony run` keeps its local worker/snapshot tick every 5s, while
   Linear reads use cheaper internal cadences: running state every 30s,
   dispatch discovery every 60s, terminal cleanup every 5 minutes, and full

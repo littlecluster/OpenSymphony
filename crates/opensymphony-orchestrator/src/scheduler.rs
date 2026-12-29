@@ -477,6 +477,12 @@ pub struct WorkerInterruptAcknowledgement {
     pub timed_out: bool,
 }
 
+struct PendingParentStop {
+    run: RunAttempt,
+    reason: Option<HarnessInterruptReason>,
+    stopped_at: TimestampMs,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkerMetadata {
     issue_id: IssueId,
@@ -1011,6 +1017,7 @@ pub struct Scheduler<T, W, M> {
     hierarchy_state_dirty: bool,
     durable_state_loaded: bool,
     pending_retry_persistence: BTreeMap<IssueId, RetryEntry>,
+    pending_parent_stops: BTreeMap<IssueId, PendingParentStop>,
     pending_cancellations: Vec<(WorkspaceRecord, WorkerId)>,
     pending_retry_exhaustion_persistence: BTreeMap<IssueId, RetryExhaustionRecord>,
     pending_finished_updates: BTreeMap<IssueId, (IssueExecution, WorkerOutcomeRecord)>,
@@ -1072,6 +1079,7 @@ where
             hierarchy_state_dirty: false,
             durable_state_loaded: false,
             pending_retry_persistence: BTreeMap::new(),
+            pending_parent_stops: BTreeMap::new(),
             pending_cancellations: Vec::new(),
             pending_retry_exhaustion_persistence: BTreeMap::new(),
             pending_finished_updates: BTreeMap::new(),
@@ -2750,7 +2758,14 @@ where
         observed_at: TimestampMs,
     ) -> Result<OrchestratorSnapshot, SchedulerError> {
         self.load_recovery_state().await?;
-        self.flush_pending_cancellations().await?;
+        // These workers already stopped. Retry only the saved outcome, using
+        // the original stop time even if several polls failed to persist it.
+        while let Some((id, stop)) = self.pending_parent_stops.pop_first() {
+            if let Some(execution) = self.executions.get(&id).cloned() {
+                self.finish_blocked_recovery(execution, &stop.run, stop.reason, stop.stopped_at)
+                    .await?;
+            }
+        }
         let stopping: Vec<_> = self
             .worker_metadata
             .values()
@@ -2760,6 +2775,8 @@ where
         for id in stopping {
             self.stop_blocked_recovery(&id, observed_at).await?;
         }
+        // A terminal refresh can remove the workspace that holds the stop.
+        self.flush_pending_cancellations().await?;
         self.flush_pending_retry_persistence().await?;
         self.flush_pending_retry_exhaustion_persistence().await?;
         let retain_failed = self.workspace.retain_failed_workspaces();
@@ -4811,7 +4828,12 @@ where
                 // the live tracker binding, discard the old workspace before
                 // restoring the retry so the replacement is materialized by
                 // the normal dispatch path.
-                if recovered_run.is_none() && recovered_workspace.is_some() && binding_changed {
+                if recovered_run.is_none()
+                    && recovered_workspace.is_some()
+                    && binding_changed
+                    && !(record.cancelled_run
+                        && record.interrupt_reason == Some(HarnessInterruptReason::OperatorCancel))
+                {
                     self.release_stale_binding_leases(
                         &record.issue,
                         recovered_workspace
@@ -4831,8 +4853,16 @@ where
                 self.upsert_active_execution(normalized.clone(), observed_at, recovered_workspace)?;
                 if record.had_in_flight_run {
                     if recovered_run.is_some() {
-                        self.restore_recovered_run(&record, recovered_run, observed_at)
-                            .await?;
+                        if let Err(error) = self
+                            .restore_recovered_run(&record, recovered_run, observed_at)
+                            .await
+                        {
+                            if !self.pending_parent_stops.contains_key(&issue_id) {
+                                return Err(error);
+                            }
+                            warn!(%issue_id, %error, "retrying stopped parent save on the next tick");
+                            continue;
+                        }
                         if binding_changed {
                             self.supersede_binding(
                                 issue_id.clone(),
@@ -5257,6 +5287,11 @@ where
                 .executions
                 .get(&normalized.id)
                 .filter(|execution| retry_exhausted_release(execution))
+                .filter(|_| {
+                    !self
+                        .pending_retry_exhaustion_persistence
+                        .contains_key(&normalized.id)
+                })
                 .and_then(|execution| execution.workspace().cloned());
             if let Some(workspace) = retry_cleanup_workspace
                 && !self.workspace.retain_failed_workspaces()
@@ -5695,6 +5730,23 @@ where
         observed_at: TimestampMs,
         retain_workspace: bool,
     ) -> Result<(), SchedulerError> {
+        // A new repository cannot override a stop or delete the only
+        // durable record of an operator cancellation for this ticket.
+        if self.executions.get(&issue_id).is_some_and(|execution| {
+            self.stopping_blocked_recovery(execution)
+                || matches!(
+                    execution.state(),
+                    crate::opensymphony_orchestrator::SchedulerState::Released {
+                        reason: ReleaseReason::Cancelled,
+                        ..
+                    }
+                )
+        }) || self
+            .pending_retry_exhaustion_persistence
+            .contains_key(&issue_id)
+        {
+            return Ok(());
+        }
         let Some(mut execution) = self.remove_execution(&issue_id) else {
             self.insert_execution(issue_id, IssueExecution::new(replacement, observed_at));
             return Ok(());
@@ -6417,10 +6469,12 @@ where
     }
 
     fn stopping_blocked_recovery(&self, execution: &IssueExecution) -> bool {
-        execution
-            .current_run()
-            .and_then(|run| self.worker_metadata.get(&run.worker_id))
-            .is_some_and(|metadata| metadata.blocked_recovery_stop.is_some())
+        self.pending_parent_stops
+            .contains_key(&execution.issue().id)
+            || execution
+                .current_run()
+                .and_then(|run| self.worker_metadata.get(&run.worker_id))
+                .is_some_and(|metadata| metadata.blocked_recovery_stop.is_some())
     }
 
     async fn stop_blocked_recovery(
@@ -6477,8 +6531,23 @@ where
                 None,
             )
             .with_harness_stopped();
-            self.record_parent_worker_outcome(&issue_id, &execution, &mut outcome)
-                .await?;
+            if let Err(error) = self
+                .record_parent_worker_outcome(&issue_id, &execution, &mut outcome)
+                .await
+            {
+                if matches!(error, SchedulerError::Workspace { .. }) {
+                    self.insert_execution(issue_id.clone(), execution);
+                    self.pending_parent_stops.insert(
+                        issue_id,
+                        PendingParentStop {
+                            run: run.clone(),
+                            reason,
+                            stopped_at: observed_at,
+                        },
+                    );
+                }
+                return Err(error);
+            }
         }
         if reason == Some(HarnessInterruptReason::OperatorCancel) {
             let workspace = execution.workspace().expect("recovered workspace").clone();
@@ -8598,6 +8667,18 @@ where
         cleanup_terminal: bool,
         abort_reason: Option<WorkerAbortReason>,
     ) -> Result<(), SchedulerError> {
+        // Keep the last evidence until the deferred write succeeds. A later
+        // tracker refresh can then perform normal terminal cleanup.
+        if self
+            .pending_retry_exhaustion_persistence
+            .contains_key(&issue_id)
+            || self
+                .executions
+                .get(&issue_id)
+                .is_some_and(|e| self.stopping_blocked_recovery(e))
+        {
+            return Ok(());
+        }
         let Some(mut execution) = self.remove_execution(&issue_id) else {
             return Ok(());
         };
@@ -10321,7 +10402,11 @@ where
     }
 
     async fn cleanup_retry_exhausted_workspace_if_ready(&mut self, issue_id: &IssueId) {
-        if self.workspace.retain_failed_workspaces() {
+        if self.workspace.retain_failed_workspaces()
+            || self
+                .pending_retry_exhaustion_persistence
+                .contains_key(issue_id)
+        {
             return;
         }
         let Some(workspace) = self

@@ -651,6 +651,7 @@ struct FakeWorkspace {
     durable_state: Option<serde_json::Value>,
     persisted_durable_states: Vec<serde_json::Value>,
     persist_durable_state_results: VecDeque<Result<(), FakeError>>,
+    fail_parent_stop_for: Option<IssueId>,
     recovered_run_started_at: BTreeMap<IssueId, TimestampMs>,
     parent_targets: Vec<crate::opensymphony_orchestrator::ParentRepositoryTarget>,
     repair_branch_reconciliations: usize,
@@ -848,6 +849,13 @@ impl WorkspaceBackend for FakeWorkspace {
     ) -> Result<(), Self::Error> {
         if let Some(result) = self.persist_durable_state_results.pop_front() {
             result?;
+        }
+        if let Some(id) = &self.fail_parent_stop_for
+            && !state["parent_integrations"][id.as_str()]["attempts"][0]["harness_stopped_at"]
+                .is_null()
+        {
+            self.fail_parent_stop_for = None;
+            return Err(FakeError::new("could not save stopped parent"));
         }
         self.durable_state = Some(state.clone());
         self.persisted_durable_states.push(state.clone());
@@ -4849,27 +4857,79 @@ async fn legacy_in_flight_parent_migrates_controller_before_reattachment() {
     assert_eq!(controller.attempts.len(), 1);
 }
 
+async fn restarting_blocked_parent(
+    harness: &str,
+) -> (
+    Scheduler<FakeTracker, FakeWorkspace, FakeWorker>,
+    IssueId,
+    ConversationMetadata,
+) {
+    let mut config = scheduler_config();
+    config.routing.harness = harness.into();
+    config.stall_timeout_ms = None;
+    let (mut scheduler, parent_id) =
+        launched_parent_scheduler_with_config("BLOCKED-PARENT", config.clone()).await;
+    let launch = &scheduler.worker().launches[0];
+    let previous = conversation(&launch.run.worker_id);
+    let recovery = RecoveryRecord {
+        issue: launch.issue.clone(),
+        workspace: launch.workspace.clone(),
+        harness_kind: Some(harness.into()),
+        ..recovered_record(Some(&launch.run.worker_id), false)
+    };
+    let mut tracker = std::mem::take(scheduler.tracker_mut());
+    tracker.active[0].blocked_by = vec![prerequisite("Closed", "canceled")];
+    let mut workspace = std::mem::take(scheduler.workspace_mut());
+    workspace.recoveries.push(recovery);
+    (
+        Scheduler::new(tracker, workspace, FakeWorker::default(), config),
+        parent_id,
+        previous,
+    )
+}
+
+#[tokio::test]
+async fn blocked_recovery_retries_saving_a_confirmed_parent_stop_without_interrupting_again() {
+    for bootstrap in [false, true] {
+        let (mut restarted, parent_id, _) =
+            restarting_blocked_parent("openhands_agent_server").await;
+        restarted.workspace_mut().fail_parent_stop_for = Some(parent_id.clone());
+        if bootstrap {
+            restarted.bootstrap(ts(200)).await.expect("retain the stop");
+        } else {
+            restarted.worker_mut().interrupt_results.push_back(Ok(
+                WorkerInterruptAcknowledgement {
+                    accepted: false,
+                    detail: None,
+                    timed_out: true,
+                },
+            ));
+            restarted.tick(ts(100)).await.expect("first stop times out");
+            let error = restarted.tick(ts(200)).await.expect_err("save failed");
+            assert!(error.to_string().contains("could not save stopped parent"));
+        }
+        assert!(restarted.workspace().fail_parent_stop_for.is_none());
+        assert!(restarted.worker().launches.is_empty());
+        let interrupts = restarted.worker().interrupts.len();
+        assert_eq!(interrupts, if bootstrap { 1 } else { 2 });
+        restarted.tracker_mut().active[0].blocked_by.clear();
+        restarted.tick(ts(3_600_200)).await.expect("retry the save");
+        assert_eq!(restarted.worker().interrupts.len(), interrupts);
+        assert_eq!(restarted.worker().aborted.len(), 1);
+        assert_eq!(restarted.worker().launches.len(), 1);
+        assert_eq!(restarted.worker().launches[0].run.normal_retry_count, 1);
+        let state: crate::opensymphony_orchestrator::DurableOrchestratorState =
+            serde_json::from_value(restarted.workspace().durable_state.clone().expect("state"))
+                .expect("decode state");
+        let controller = &state.parent_integrations[&parent_id];
+        assert_eq!(controller.attempts[0].harness_stopped_at, Some(ts(200)));
+    }
+}
+
 #[tokio::test]
 async fn blocked_recovery_resumes_a_stopped_parent_after_its_prerequisite_completes() {
     for harness in ["openhands_agent_server", "codex_app_server"] {
-        let mut config = scheduler_config();
-        config.routing.harness = harness.into();
-        config.stall_timeout_ms = None;
-        let (mut scheduler, parent_id) =
-            launched_parent_scheduler_with_config("BLOCKED-PARENT", config.clone()).await;
-        let launch = &scheduler.worker().launches[0];
-        let previous = conversation(&launch.run.worker_id);
-        let recovery = RecoveryRecord {
-            issue: launch.issue.clone(),
-            workspace: launch.workspace.clone(),
-            harness_kind: Some(harness.into()),
-            ..recovered_record(Some(&launch.run.worker_id), false)
-        };
-        let mut tracker = std::mem::take(scheduler.tracker_mut());
-        tracker.active[0].blocked_by = vec![prerequisite("Closed", "canceled")];
-        let mut workspace = std::mem::take(scheduler.workspace_mut());
-        workspace.recoveries.push(recovery);
-        let mut restarted = Scheduler::new(tracker, workspace, FakeWorker::default(), config);
+        let (mut restarted, parent_id, previous) = restarting_blocked_parent(harness).await;
         restarted.tick(ts(200)).await.expect("stop blocked parent");
         assert!(restarted.worker().launches.is_empty());
         assert_eq!(
@@ -7778,6 +7838,42 @@ async fn retry_state_survives_a_failed_manifest_persistence() {
 }
 
 #[tokio::test]
+async fn blocked_recovery_retains_the_workspace_until_the_retry_limit_is_saved() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.config.max_retry_attempts = Some(0);
+    sim.restart(false);
+    let worker = WorkerId::new("worker-before-restart").expect("worker");
+    sim.scheduler.tracker_mut().active[0].blocked_by = vec![prerequisite("Closed", "canceled")];
+    let workspace = sim.scheduler.workspace_mut();
+    workspace
+        .recoveries
+        .push(recovered_record(Some(&worker), false));
+    workspace
+        .persist_retry_exhaustion_results
+        .push_back(Err(FakeError {
+            message: "marker write failed".into(),
+            category: None,
+            retry_after: None,
+        }));
+    sim.scheduler
+        .bootstrap(ts(sim.now))
+        .await
+        .expect("bootstrap");
+    assert!(
+        sim.scheduler
+            .workspace()
+            .persisted_retry_exhaustions
+            .is_empty()
+    );
+    assert!(sim.scheduler.workspace().failed_cleaned.is_empty());
+    sim.scheduler.tracker_mut().active[0].blocked_by.clear();
+    sim.poll().await;
+    assert_eq!(sim.scheduler.workspace().persisted_retry_exhaustions, [0]);
+    assert_eq!(sim.scheduler.workspace().failed_cleaned, ["COE-30"]);
+    assert_eq!(sim.launches(), 0);
+}
+
+#[tokio::test]
 async fn exhaustion_persistence_failure_keeps_released_execution_tracked() {
     let tracker = FakeTracker {
         active: vec![tracker_issue("lin-270", "COE-270", "In Progress", 0)],
@@ -8517,6 +8613,62 @@ async fn queued_binding_change_reconciles_before_retry_is_due() {
         .await
         .expect("running retry reconciliation must not starve discovery");
     assert_eq!(scheduler.tracker().summary_requests, 1);
+}
+
+#[tokio::test]
+async fn blocked_recovery_keeps_a_cancellation_when_the_repository_changes() {
+    for (harness, delayed) in [
+        ("codex_app_server", false),
+        ("openhands_agent_server", true),
+    ] {
+        let worker = WorkerId::new("worker-cancel").expect("worker");
+        let mut record = recovered_record(Some(&worker), false);
+        record.harness_kind = Some(harness.into());
+        record.interrupt_reason = Some(HarnessInterruptReason::OperatorCancel);
+        let routing = repository_routing();
+        let old = routing.resolve(&["repo:one".into()], Some("project-id"), None, false);
+        record.recovered_run.as_mut().unwrap().repository_binding = old.resolved_binding().cloned();
+        record.issue.repository_binding = Some(old);
+        let mut issue = tracker_issue("lin-30", "COE-30", "In Progress", 0);
+        issue.project_id = Some("project-id".into());
+        issue.labels = vec!["repo:two".into()];
+        issue.blocked_by = vec![prerequisite("Closed", "canceled")];
+        let mut other = tracker_issue("lin-31", "COE-31", "Todo", 1);
+        other.project_id = issue.project_id.clone();
+        other.labels = issue.labels.clone();
+        let tracker = FakeTracker {
+            active: vec![issue, other],
+            ..Default::default()
+        };
+        let workspace = FakeWorkspace {
+            recoveries: vec![record],
+            ..Default::default()
+        };
+        let mut config = scheduler_config();
+        config.repository_routing = Some(routing);
+        let mut scheduler = Scheduler::new(tracker, workspace, FakeWorker::default(), config);
+        if delayed {
+            scheduler.worker_mut().interrupt_results.push_back(Ok(
+                WorkerInterruptAcknowledgement {
+                    accepted: false,
+                    timed_out: true,
+                    detail: None,
+                },
+            ));
+        }
+        scheduler.bootstrap(ts(100)).await.expect("bootstrap");
+        assert!(scheduler.workspace().removed.is_empty());
+        assert_eq!(scheduler.worker().interrupts.len(), usize::from(delayed));
+        scheduler.tracker_mut().active[0].blocked_by.clear();
+        scheduler.tick(ts(3_600_200)).await.expect("full refresh");
+        assert_eq!(scheduler.workspace().persisted_cancellations, [worker]);
+        assert!(scheduler.workspace().removed.is_empty());
+        assert_eq!(scheduler.worker().launches.len(), 1);
+        assert_eq!(
+            scheduler.worker().launches[0].issue.identifier.as_str(),
+            "COE-31"
+        );
+    }
 }
 
 #[tokio::test]

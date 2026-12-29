@@ -151,6 +151,9 @@ Current implementation:
   A temporary write failure at startup or on a later poll retries only
   the cancellation record. A stopped parent can resume after its blocker
   completes and the full set of child links is refreshed.
+  The tests also fail a parent stop write and a retry limit write. They
+  verify recovery without a second interrupt or premature cleanup. Changing
+  repositories must preserve cancellation and let unrelated work launch.
 - `cargo test --locked --lib recover_workspaces_preserves_confirmed_operator_cancellation`
   checks the saved cancellation through the CLI workspace reader.
 - `cargo test --locked --test scheduler cached_dispatch` checks that a newly
