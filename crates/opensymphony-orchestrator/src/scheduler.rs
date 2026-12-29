@@ -1011,6 +1011,7 @@ pub struct Scheduler<T, W, M> {
     hierarchy_state_dirty: bool,
     durable_state_loaded: bool,
     pending_retry_persistence: BTreeMap<IssueId, RetryEntry>,
+    pending_cancellations: Vec<(WorkspaceRecord, WorkerId)>,
     pending_retry_exhaustion_persistence: BTreeMap<IssueId, RetryExhaustionRecord>,
     pending_finished_updates: BTreeMap<IssueId, (IssueExecution, WorkerOutcomeRecord)>,
     pending_recovery: Option<Vec<RecoveryRecord>>,
@@ -1071,6 +1072,7 @@ where
             hierarchy_state_dirty: false,
             durable_state_loaded: false,
             pending_retry_persistence: BTreeMap::new(),
+            pending_cancellations: Vec::new(),
             pending_retry_exhaustion_persistence: BTreeMap::new(),
             pending_finished_updates: BTreeMap::new(),
             pending_recovery: None,
@@ -2743,6 +2745,7 @@ where
         observed_at: TimestampMs,
     ) -> Result<OrchestratorSnapshot, SchedulerError> {
         self.load_recovery_state().await?;
+        self.flush_pending_cancellations().await?;
         let stopping: Vec<_> = self
             .worker_metadata
             .values()
@@ -6461,18 +6464,14 @@ where
     ) -> Result<(), SchedulerError> {
         let issue_id = execution.issue().id.clone();
         if reason == Some(HarnessInterruptReason::OperatorCancel) {
-            let workspace = execution.workspace().expect("recovered workspace");
-            self.workspace
-                .persist_recovered_cancellation(workspace, worker_id)
-                .await
-                .map_err(|error| SchedulerError::Workspace {
-                    detail: error.to_string(),
-                })?;
+            let workspace = execution.workspace().expect("recovered workspace").clone();
             self.insert_execution(
                 issue_id,
                 execution.release(observed_at, ReleaseReason::Cancelled, None)?,
             );
-            return Ok(());
+            self.pending_cancellations
+                .push((workspace, worker_id.clone()));
+            return self.flush_pending_cancellations().await;
         }
         if execution.current_run().is_some() {
             execution = execution
@@ -9351,6 +9350,21 @@ where
             )?,
         };
         Ok(execution.queue_retry(retry, outcome)?)
+    }
+
+    // A confirmed stop has no worker left to interrupt. Retry only the
+    // manifest write before allowing any more dispatch or cleanup.
+    async fn flush_pending_cancellations(&mut self) -> Result<(), SchedulerError> {
+        while let Some((workspace, worker_id)) = self.pending_cancellations.last() {
+            self.workspace
+                .persist_recovered_cancellation(workspace, worker_id)
+                .await
+                .map_err(|error| SchedulerError::Workspace {
+                    detail: error.to_string(),
+                })?;
+            self.pending_cancellations.pop();
+        }
+        Ok(())
     }
 
     async fn flush_pending_retry_persistence(&mut self) -> Result<(), SchedulerError> {

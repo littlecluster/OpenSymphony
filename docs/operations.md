@@ -464,7 +464,9 @@ Operational implications:
   in effect even if the prerequisite is later completed. Restarting does
   not reset the retry allowance. After a confirmed stop the scheduler
   saves the cancellation or next retry so a second restart can recover
-  the decision without attaching the previous run.
+  the decision without attaching the previous run. A failed cancellation
+  write holds dispatch until the next successful save. Check the workspace
+  is writable before restarting the service.
 - `opensymphony run` keeps its local worker/snapshot tick every 5s, while
   Linear reads use cheaper internal cadences: running state every 30s,
   dispatch discovery every 60s, terminal cleanup every 5 minutes, and full

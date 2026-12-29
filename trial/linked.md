@@ -59,7 +59,8 @@ Only a trusted host operator should edit it.
    ```
 
 4. The launch list is fixed until shutdown. Stop with Ctrl-C before changing
-   it. On restart after a cancellation, name only the remaining Todo issues.
+   it. [Retain completed work](#retain-completed-work) before restarting with
+   a smaller list. After a cancellation, name only the remaining Todo issues.
    Keep the cancelled blocker linked. A successful cancellation test requires
    evidence that independent work ran while the dependent issue stayed
    blocked, including after restart. A rejected launch proves neither.
@@ -73,7 +74,8 @@ Only a trusted host operator should edit it.
    Compare `git -C var/trial/seed rev-parse HEAD` with the verification record.
    Replace `null` in the relevant entry with the full 40-character commit ID
    in quotes. Mark the prerequisite Done and retain the blocking link.
-3. Check the current Todo set and restart with the remaining IDs. If a
+3. [Retain the completed workspace](#retain-completed-work) before restarting.
+4. Check the current Todo set and restart with the remaining IDs. If a
    workspace still has the old version or has local edits, stop and preserve
    it for review. Prepare a clean checkout before retrying. The launcher
    never resets an existing workspace to make the check pass.
@@ -86,6 +88,53 @@ checkout, including clean product files. Only OpenSymphony's run records
 under `.opensymphony/` and `.opensymphony.after_create.json` are excluded
 from the file comparison. Changing the private settings requires a restart.
 The model never receives the Linear key or the private settings file.
+
+## Retain completed work
+
+The worker guard refuses to archive a Codex thread once its ticket leaves
+the selected Todo set. A completed workspace left in the shared folder can
+cause repeated cleanup attempts. Keep the guard and the Todo list intact.
+This manual move preserves the files and leaves the thread unarchived.
+
+Stop the runner first. Confirm the ticket is Done, the recorded run finished
+successfully and the exact checkout matches the independently verified
+commit and evidence. Check that no process, container, pending retry or
+active lease still uses it. Stop if anything is uncertain. Leave cancelled,
+failed or unfinished work in place for reconciliation.
+
+From the repository root, replace `DEMO-1` with that single completed ID.
+Move only its folder, including hidden files, into ignored private storage.
+Leave the shared ledger, other tickets and seed in place.
+
+```sh
+(
+  set -eu
+  umask 077
+  issue=DEMO-1
+  case "$issue" in ''|*[!A-Z0-9_-]*) exit 1 ;; esac
+  live=var/trial/control/workspaces
+  saved=var/trial/retained
+  for part in var var/trial var/trial/control "$live" "$saved"; do
+    test ! -L "$part"
+  done
+  mkdir -p "$saved"
+  src="$live/$issue"
+  dst="$saved/$issue"
+  test -d "$src"
+  test ! -L "$src"
+  test ! -e "$dst"
+  test ! -L "$dst"
+  /bin/mv -n "$src" "$dst"
+  test ! -e "$src"
+  test -d "$dst"
+)
+```
+
+Check the saved copy against the evidence and record its location privately.
+If any step fails or either path is unexpected, stop and inspect both paths.
+To restore for inspection, stop the runner and repeat the same checks with
+`src="$saved/$issue"` and `dst="$live/$issue"`. Never replace an existing
+workspace. Retain the completed folder again before a reduced-set restart.
 
 ## Host tools
 

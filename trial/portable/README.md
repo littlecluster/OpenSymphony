@@ -132,6 +132,14 @@ for the initial trials. Follow the [linked trial instructions](../linked.md)
 for approved work. Launch through `trial/mac` to keep the root project's
 configuration separate. Keep staging and production promotions manual.
 
+Before restarting the same control directory with fewer Todo tickets,
+stop the runner and [retain completed work](../linked.md#retain-completed-work).
+Only move a finished, independently verified Done workspace with no active
+processes or leases. Keep the shared ledger in place. The worker guard
+refuses to archive threads outside the selected set, so leaving a completed
+workspace there can cause repeated cleanup attempts. The linked guide covers
+private storage and restoration without overwriting files.
+
 ## 4. Check a proposed public change
 
 [public-files.txt](public-files.txt) lists the exact paths reviewed for this

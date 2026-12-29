@@ -148,6 +148,7 @@ Current implementation:
   stop per poll, preserves cancellations and enforces the remaining retry
   allowance, including a limit of zero on an interrupted first run. A second
   restart with the blocker removed must respect the saved decision.
+  A temporary write failure retries only the cancellation record.
 - `cargo test --locked --lib recover_workspaces_preserves_confirmed_operator_cancellation`
   checks the saved cancellation through the CLI workspace reader.
 - `cargo test --locked --test scheduler cached_dispatch` checks that a newly

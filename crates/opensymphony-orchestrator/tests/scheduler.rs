@@ -645,6 +645,7 @@ struct FakeWorkspace {
     persist_retry_pending_results: VecDeque<Result<(), FakeError>>,
     persisted_interrupt_reasons: Vec<HarnessInterruptReason>,
     persisted_cancellations: Vec<WorkerId>,
+    fail_next_cancellation: bool,
     persist_interrupt_results: VecDeque<Result<(), FakeError>>,
     retain_failed: bool,
     durable_state: Option<serde_json::Value>,
@@ -995,6 +996,13 @@ impl WorkspaceBackend for FakeWorkspace {
         _workspace: &WorkspaceRecord,
         worker_id: &WorkerId,
     ) -> Result<(), Self::Error> {
+        if std::mem::take(&mut self.fail_next_cancellation) {
+            return Err(FakeError {
+                message: "temporary write failure".into(),
+                category: None,
+                retry_after: None,
+            });
+        }
         self.persisted_cancellations.push(worker_id.clone());
         Ok(())
     }
@@ -12623,6 +12631,37 @@ async fn discovery_cancellation_overrides_cached_dispatch_but_allows_independent
     sim.now += MINUTE_MS;
     sim.poll().await;
     assert_eq!(sim.scheduler.workspace().ensured, vec!["COE-31"]);
+}
+
+#[tokio::test]
+async fn blocked_recovery_retries_a_failed_cancellation_write_without_another_interrupt() {
+    let mut sim = WaitSim::new("In Progress");
+    let worker = WorkerId::new("worker-cancel").expect("worker id");
+    let mut record = recovered_record(Some(&worker), false);
+    record.interrupt_reason = Some(HarnessInterruptReason::OperatorCancel);
+    sim.scheduler.tracker_mut().active[0].blocked_by = vec![prerequisite("Closed", "canceled")];
+    sim.scheduler.workspace_mut().recoveries.push(record);
+    sim.scheduler
+        .worker_mut()
+        .interrupt_results
+        .push_back(Ok(WorkerInterruptAcknowledgement {
+            accepted: false,
+            timed_out: true,
+            detail: None,
+        }));
+    sim.poll().await;
+    sim.scheduler.workspace_mut().fail_next_cancellation = true;
+    sim.now += POLL_MS;
+    assert!(matches!(
+        sim.scheduler.tick(ts(sim.now)).await,
+        Err(crate::opensymphony_orchestrator::SchedulerError::Workspace { .. })
+    ));
+    assert!(sim.scheduler.workspace().persisted_cancellations.is_empty());
+    sim.scheduler.tracker_mut().active[0].blocked_by.clear();
+    sim.run_minutes(1).await;
+    assert_eq!(sim.scheduler.workspace().persisted_cancellations, [worker]);
+    assert_eq!(sim.scheduler.worker().interrupts.len(), 2);
+    assert_eq!(sim.launches(), 0);
 }
 
 #[tokio::test]
