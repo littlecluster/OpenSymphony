@@ -13012,13 +13012,30 @@ async fn blocked_recovery_retains_the_retry_budget() {
 
 #[tokio::test]
 async fn blocked_recovery_retries_stops_and_respects_operator_cancel() {
-    for (cancelled, stall) in [(false, None), (true, None), (true, Some(500))] {
-        let mut sim = WaitSim::new("In Progress");
+    for (cancelled, stall, merging) in [
+        (false, None, false),
+        (true, None, false),
+        (true, Some(500), false),
+        (true, None, true),
+    ] {
+        let mut sim = WaitSim::new(if merging {
+            "Human Review"
+        } else {
+            "In Progress"
+        });
+        if merging {
+            sim.config
+                .active_states
+                .extend(["Human Review".into(), "Merging".into()]);
+        }
         sim.config.stall_timeout_ms = stall;
         sim.restart(false);
         sim.scheduler.tracker_mut().active[0].blocked_by = vec![prerequisite("Closed", "canceled")];
         let worker_id = WorkerId::new("worker-live").expect("worker id");
         let mut record = recovered_record(Some(&worker_id), false);
+        if merging {
+            record.issue = normalized_issue("lin-30", "COE-30", "Human Review");
+        }
         let reason = if cancelled {
             record.interrupt_reason = Some(HarnessInterruptReason::OperatorCancel);
             HarnessInterruptReason::OperatorCancel
@@ -13043,6 +13060,10 @@ async fn blocked_recovery_retries_stops_and_respects_operator_cancel() {
         assert_eq!(sim.scheduler.worker().interrupts.len(), 1);
         assert_eq!(sim.scheduler.worker().interrupts[0].reason, reason);
         assert_eq!(sim.launches(), 0);
+        if merging {
+            sim.now += 30_000;
+            sim.set_state("Merging");
+        }
         sim.scheduler.tracker_mut().active[0].blocked_by.clear();
         sim.poll().await;
         assert_eq!(sim.scheduler.worker().interrupts.len(), 2);

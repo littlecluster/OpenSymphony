@@ -144,7 +144,8 @@ Current implementation:
   cancelling an explicit prerequisite keeps dependent work blocked across
   tracker refresh, retry and restart, including custom state names.
 - `cargo test --locked --test scheduler blocked_recovery_` simulates
-  two stop timeouts with stall detection on and off. Recovery sends one
+  two stop timeouts with stall detection on and off and a change from
+  Human Review to Merging while the stop is pending. Recovery sends one
   stop per poll, preserves cancellations and enforces the remaining retry
   allowance, including a limit of zero on an interrupted first run. A second
   restart with the blocker removed must respect the saved decision.

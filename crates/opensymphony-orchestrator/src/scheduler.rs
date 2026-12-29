@@ -5884,6 +5884,11 @@ where
         issue: &NormalizedIssue,
     ) -> Option<(IssueId, IssueExecution, RunAttempt, String)> {
         let existing = self.executions.get(&issue.id)?;
+        // Recovery already owns the stop. A second interrupt could replace
+        // the operator's cancellation with a request to resume merging.
+        if self.stopping_blocked_recovery(existing) {
+            return None;
+        }
         let retrying_failed_merging_interrupt = existing.interrupt().is_some_and(|interrupt| {
             interrupt.command.reason == HarnessInterruptReason::TrackerMergingSupersedesHumanReview
                 && matches!(
