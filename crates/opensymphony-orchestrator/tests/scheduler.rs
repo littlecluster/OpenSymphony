@@ -4850,6 +4850,56 @@ async fn legacy_in_flight_parent_migrates_controller_before_reattachment() {
 }
 
 #[tokio::test]
+async fn blocked_recovery_resumes_a_stopped_parent_after_its_prerequisite_completes() {
+    for harness in ["openhands_agent_server", "codex_app_server"] {
+        let mut config = scheduler_config();
+        config.routing.harness = harness.into();
+        config.stall_timeout_ms = None;
+        let (mut scheduler, parent_id) =
+            launched_parent_scheduler_with_config("BLOCKED-PARENT", config.clone()).await;
+        let launch = &scheduler.worker().launches[0];
+        let previous = conversation(&launch.run.worker_id);
+        let recovery = RecoveryRecord {
+            issue: launch.issue.clone(),
+            workspace: launch.workspace.clone(),
+            harness_kind: Some(harness.into()),
+            ..recovered_record(Some(&launch.run.worker_id), false)
+        };
+        let mut tracker = std::mem::take(scheduler.tracker_mut());
+        tracker.active[0].blocked_by = vec![prerequisite("Closed", "canceled")];
+        let mut workspace = std::mem::take(scheduler.workspace_mut());
+        workspace.recoveries.push(recovery);
+        let mut restarted = Scheduler::new(tracker, workspace, FakeWorker::default(), config);
+        restarted.tick(ts(200)).await.expect("stop blocked parent");
+        assert!(restarted.worker().launches.is_empty());
+        assert_eq!(
+            restarted.worker().interrupts.len(),
+            usize::from(harness == "openhands_agent_server")
+        );
+        let state: crate::opensymphony_orchestrator::DurableOrchestratorState =
+            serde_json::from_value(restarted.workspace().durable_state.clone().expect("state"))
+                .expect("decode state");
+        let controller = &state.parent_integrations[&parent_id];
+        assert!(!controller.has_unreconciled_harness());
+        assert_eq!(controller.attempts[0].harness_stopped_at, Some(ts(200)));
+
+        restarted.tracker_mut().active[0].blocked_by = vec![prerequisite("Done", "completed")];
+        restarted
+            .tick(ts(3_600_200))
+            .await
+            .expect("refresh the full hierarchy");
+        assert_eq!(restarted.worker().launches.len(), 1, "{harness}");
+        assert_eq!(
+            restarted.worker().launches[0]
+                .expected_parent_conversation_id
+                .as_deref(),
+            Some(previous.conversation_id.as_str())
+        );
+        assert_eq!(restarted.worker().launches[0].issue.id, parent_id);
+    }
+}
+
+#[tokio::test]
 async fn recovered_parent_is_stopped_and_reinserted_when_attachment_persistence_fails() {
     let (scheduler, parent_id) = launched_parent_scheduler("RECOVERY-PERSIST-FAILURE").await;
     let launch = scheduler.worker().launches[0].clone();
@@ -12593,6 +12643,39 @@ async fn cached_dispatch_isolates_a_missing_issue_without_losing_other_candidate
 }
 
 #[tokio::test]
+async fn cached_dispatch_skips_parents_without_full_child_edges() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.scheduler.tracker_mut().active[0].sub_issues = vec![TrackerIssueRef {
+        id: "child".into(),
+        identifier: "COE-CHILD".into(),
+        title: None,
+        url: None,
+        state: "Done".into(),
+        state_kind: TrackerIssueStateKind::Completed,
+    }];
+    sim.poll().await;
+    assert_eq!(sim.scheduler.tracker().parent_evidence_requests, 1);
+    for _ in 0..3 {
+        sim.poll().await;
+    }
+    assert_eq!(sim.launches(), 0);
+    assert_eq!(sim.scheduler.tracker().detail_requests.len(), 0);
+}
+
+#[tokio::test]
+async fn cached_dispatch_still_launches_due_parent_repairs() {
+    let (mut scheduler, _) = launched_parent_scheduler("CACHED-REPAIR").await;
+    let target = scheduler.workspace().parent_targets[0].clone();
+    scheduler.workspace_mut().repair_instruction_hash = Some(target.instruction_hash);
+    enqueue_failed_parent_repair_request(&mut scheduler, target.repository_id, 150);
+    scheduler.tick(ts(150)).await.expect("queue repair");
+    scheduler.tick(ts(5_150)).await.expect("launch repair");
+    assert_eq!(scheduler.tracker().detail_requests.len(), 1);
+    assert_eq!(scheduler.worker().launches.len(), 2);
+    assert!(scheduler.worker().launches[1].parent_repair.is_some());
+}
+
+#[tokio::test]
 async fn cached_dispatch_waits_for_current_details_after_a_failed_read() {
     let mut sim = WaitSim::new("Human Review");
     sim.poll().await;
@@ -12631,6 +12714,37 @@ async fn discovery_cancellation_overrides_cached_dispatch_but_allows_independent
     sim.now += MINUTE_MS;
     sim.poll().await;
     assert_eq!(sim.scheduler.workspace().ensured, vec!["COE-31"]);
+}
+
+#[tokio::test]
+async fn blocked_recovery_retries_cancellation_after_a_failed_bootstrap_write() {
+    for harness in ["openhands_agent_server", "codex_app_server"] {
+        let mut sim = WaitSim::new("In Progress");
+        let worker = WorkerId::new("worker-cancel").expect("worker id");
+        let mut record = recovered_record(Some(&worker), false);
+        record.harness_kind = Some(harness.into());
+        record.interrupt_reason = Some(HarnessInterruptReason::OperatorCancel);
+        sim.scheduler.tracker_mut().active[0].blocked_by = vec![prerequisite("Closed", "canceled")];
+        sim.scheduler.workspace_mut().recoveries.push(record);
+        sim.scheduler.workspace_mut().fail_next_cancellation = true;
+        sim.scheduler
+            .bootstrap(ts(sim.now))
+            .await
+            .expect("bootstrap");
+        assert!(sim.scheduler.workspace().persisted_cancellations.is_empty());
+        let stops = sim.scheduler.worker().interrupts.len();
+        sim.scheduler.tracker_mut().active[0].blocked_by.clear();
+        sim.scheduler.workspace_mut().fail_next_cancellation = true;
+        sim.now += POLL_MS;
+        assert!(matches!(
+            sim.scheduler.tick(ts(sim.now)).await,
+            Err(crate::opensymphony_orchestrator::SchedulerError::Workspace { .. })
+        ));
+        sim.poll().await;
+        assert_eq!(sim.scheduler.workspace().persisted_cancellations, [worker]);
+        assert_eq!(sim.scheduler.worker().interrupts.len(), stops);
+        assert_eq!(sim.launches(), 0);
+    }
 }
 
 #[tokio::test]

@@ -148,7 +148,9 @@ Current implementation:
   stop per poll, preserves cancellations and enforces the remaining retry
   allowance, including a limit of zero on an interrupted first run. A second
   restart with the blocker removed must respect the saved decision.
-  A temporary write failure retries only the cancellation record.
+  A temporary write failure at startup or on a later poll retries only
+  the cancellation record. A stopped parent can resume after its blocker
+  completes and the full set of child links is refreshed.
 - `cargo test --locked --lib recover_workspaces_preserves_confirmed_operator_cancellation`
   checks the saved cancellation through the CLI workspace reader.
 - `cargo test --locked --test scheduler cached_dispatch` checks that a newly
@@ -156,6 +158,8 @@ Current implementation:
   starting between discovery passes. It also checks that completing the
   prerequisite restores eligibility, even while the worker slots are full.
   A missing ticket in a batch must leave unrelated tickets eligible.
+  Ordinary parents wait for a full refresh without extra detail requests.
+  Due parent repairs can still run between refreshes.
 - the memory scope and terminal capture tests cover parent grants across exact descendants, denial of unrelated repositories and work items, parent runtime-envelope capture, and preservation of every verified repository commit
 - `cargo test --lib orchestrator_run::backends::tests` covers runtime workspace-manifest recovery, in-flight run detection from `run.json`, and launch-path failure handling in the concrete CLI adapter
 - `cargo test --test workspace_manager` covers durable checkout/staging ownership-marker sweeps, preservation of foreign generation-shaped directories and staging content, receipt-owned recovery, and the retry verification mode that permits legitimate worker changes while retaining checkout provenance checks

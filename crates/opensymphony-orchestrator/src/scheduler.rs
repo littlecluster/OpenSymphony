@@ -2714,6 +2714,11 @@ where
             self.record_full_detail_refresh(observed_at);
             self.bootstrap_recovery(&tracker_snapshot, observed_at)
                 .await?;
+            // Startup errors exit the CLI. Keep this write queued instead,
+            // since tick must save it successfully before dispatching.
+            if let Err(error) = self.flush_pending_cancellations().await {
+                warn!(%error, "retrying recovered cancellation on the next tick");
+            }
             self.reconcile_tracker_state(&tracker_snapshot, observed_at)
                 .await?;
         }
@@ -2923,6 +2928,8 @@ where
             }
         }
 
+        // Recovery can also complete during this tick, after its first flush.
+        self.flush_pending_cancellations().await?;
         let discovered = dispatch_candidates.is_some();
         if let Some(candidates) = dispatch_candidates {
             match candidates {
@@ -5521,6 +5528,11 @@ where
                 if issue.sub_issues.is_empty() && self.parent_issue_ids.contains(&issue.id) {
                     return false;
                 }
+                // Only a repair in progress can launch without the complete
+                // parent-child links from a full tracker refresh.
+                if !issue.sub_issues.is_empty() && self.parent_repair_cycle(&issue.id).is_none() {
+                    return false;
+                }
                 // Discovery still sees label and state changes. Between passes
                 // only fetch details if this issue could use a worker slot.
                 if issue
@@ -6121,20 +6133,6 @@ where
         let blocked = ((interrupted_launch || parked)
             && !self.admit_model_run(current_execution.issue(), observed_at))
             || current_execution.issue().has_incomplete_blockers();
-        if blocked {
-            warn!(issue_id = %issue_id, "not reattaching a recovered worker to a blocked issue");
-            if !self.worker.recovered_run_may_be_live(record) {
-                return self
-                    .finish_blocked_recovery(
-                        current_execution,
-                        &recovered_run.worker_id,
-                        recovered_run.normal_retry_count,
-                        interrupt_reason,
-                        observed_at,
-                    )
-                    .await;
-            }
-        }
         let recovered_binding = recovered_run
             .repository_binding
             .clone()
@@ -6174,6 +6172,14 @@ where
                 .and_then(RepositoryBindingOutcome::resolved_binding)
                 .cloned()
         }));
+        if blocked {
+            warn!(issue_id = %issue_id, "not reattaching a recovered worker to a blocked issue");
+            if !self.worker.recovered_run_may_be_live(record) {
+                return self
+                    .finish_blocked_recovery(current_execution, &run, interrupt_reason, observed_at)
+                    .await;
+            }
+        }
         execution = Self::claim_recovered_run(execution, &run)?;
         if blocked {
             let execution = execution.start_running(
@@ -6437,15 +6443,11 @@ where
             )
             .await?
         {
-            let reason = execution.interrupt().map(|i| i.command.reason);
+            let reason = execution
+                .interrupt()
+                .map(|interrupt| interrupt.command.reason);
             return self
-                .finish_blocked_recovery(
-                    execution,
-                    &run.worker_id,
-                    run.normal_retry_count,
-                    reason,
-                    observed_at,
-                )
+                .finish_blocked_recovery(execution, &run, reason, observed_at)
                 .await;
         }
         self.insert_execution(issue_id.clone(), execution);
@@ -6457,12 +6459,27 @@ where
     async fn finish_blocked_recovery(
         &mut self,
         mut execution: IssueExecution,
-        worker_id: &WorkerId,
-        consumed: u32,
+        run: &RunAttempt,
         reason: Option<HarnessInterruptReason>,
         observed_at: TimestampMs,
     ) -> Result<(), SchedulerError> {
         let issue_id = execution.issue().id.clone();
+        if self
+            .hierarchy_state
+            .parent_integrations
+            .contains_key(&issue_id)
+        {
+            let mut outcome = WorkerOutcomeRecord::from_run(
+                run,
+                WorkerOutcomeKind::Cancelled,
+                observed_at,
+                Some("recovered turn stopped while blocked".to_owned()),
+                None,
+            )
+            .with_harness_stopped();
+            self.record_parent_worker_outcome(&issue_id, &execution, &mut outcome)
+                .await?;
+        }
         if reason == Some(HarnessInterruptReason::OperatorCancel) {
             let workspace = execution.workspace().expect("recovered workspace").clone();
             self.insert_execution(
@@ -6470,8 +6487,8 @@ where
                 execution.release(observed_at, ReleaseReason::Cancelled, None)?,
             );
             self.pending_cancellations
-                .push((workspace, worker_id.clone()));
-            return self.flush_pending_cancellations().await;
+                .push((workspace, run.worker_id.clone()));
+            return Ok(());
         }
         if execution.current_run().is_some() {
             execution = execution
@@ -6480,7 +6497,7 @@ where
         }
         let issue = execution.issue().clone();
         self.insert_execution(issue_id.clone(), execution);
-        self.recover_interrupted_retry(&issue, consumed, observed_at)
+        self.recover_interrupted_retry(&issue, run.normal_retry_count, observed_at)
             .await?;
         self.persist_retry_if_queued(&issue_id).await
     }
