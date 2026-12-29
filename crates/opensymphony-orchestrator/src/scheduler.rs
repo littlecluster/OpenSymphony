@@ -1014,7 +1014,7 @@ pub struct Scheduler<T, W, M> {
     last_poll_at: Option<TimestampMs>,
     last_running_state_refresh_at: Option<TimestampMs>,
     last_dispatch_discovery_at: Option<TimestampMs>,
-    /// Unclaimed candidates confirmed inactive or out of scope by a detail read.
+    /// Candidates confirmed missing, inactive or out of scope by a detail read.
     deferred_dispatch_ids: HashSet<IssueId>,
     last_wait_observation_at: Option<TimestampMs>,
     wait_observation_blocked_until: Option<TimestampMs>,
@@ -4828,30 +4828,13 @@ where
                             self.retry_recovered_interrupt(&issue_id, observed_at)
                                 .await?;
                         }
-                    } else if self.retry_limit_reached(record.normal_retry_count) {
-                        self.persist_retry_exhaustion(&record.issue, record.normal_retry_count)
-                            .await?;
-                        self.mark_recovered_retry_exhausted(
-                            &issue_id,
+                    } else {
+                        self.recover_interrupted_retry(
+                            &normalized,
                             record.normal_retry_count,
                             observed_at,
-                        )?;
-                    } else {
-                        let normal_retry_count = record.normal_retry_count.saturating_add(1);
-                        let retry = RetryEntry {
-                            issue_id: normalized.id.clone(),
-                            identifier: normalized.identifier.clone(),
-                            attempt: RetryAttempt::new(normal_retry_count)?,
-                            normal_retry_count,
-                            scheduled_at: observed_at,
-                            due_at: observed_at,
-                            reason: RetryReason::Reconciliation,
-                            error: None,
-                        };
-                        let execution = self
-                            .remove_execution(&issue_id)
-                            .expect("active recovery execution should be present");
-                        self.insert_execution(issue_id.clone(), execution.restore_retry(retry)?);
+                        )
+                        .await?;
                     }
                 } else if record.cancelled_run && !record.pending_retry {
                     let execution = self
@@ -5514,10 +5497,10 @@ where
         self.executions
             .values()
             .filter(|execution| {
-                (execution.status() == SchedulerStatus::Unclaimed
-                    && !self.deferred_dispatch_ids.contains(&execution.issue().id))
-                    || (self.retry_is_due(execution, observed_at)
-                        && self.retry_state_is_confirmed(execution))
+                !self.deferred_dispatch_ids.contains(&execution.issue().id)
+                    && (execution.status() == SchedulerStatus::Unclaimed
+                        || (self.retry_is_due(execution, observed_at)
+                            && self.retry_state_is_confirmed(execution)))
             })
             .filter(|execution| {
                 let issue = execution.issue();
@@ -6065,6 +6048,34 @@ where
         Ok(changed)
     }
 
+    async fn recover_interrupted_retry(
+        &mut self,
+        issue: &NormalizedIssue,
+        consumed: u32,
+        observed_at: TimestampMs,
+    ) -> Result<(), SchedulerError> {
+        if self.retry_limit_reached(consumed) {
+            self.persist_retry_exhaustion(issue, consumed).await?;
+            return self.mark_recovered_retry_exhausted(&issue.id, consumed, observed_at);
+        }
+        let normal_retry_count = consumed.saturating_add(1);
+        let retry = RetryEntry {
+            issue_id: issue.id.clone(),
+            identifier: issue.identifier.clone(),
+            attempt: RetryAttempt::new(normal_retry_count)?,
+            normal_retry_count,
+            scheduled_at: observed_at,
+            due_at: observed_at,
+            reason: RetryReason::Reconciliation,
+            error: None,
+        };
+        let execution = self
+            .remove_execution(&issue.id)
+            .expect("active recovery execution should be present");
+        self.insert_execution(issue.id.clone(), execution.restore_retry(retry)?);
+        Ok(())
+    }
+
     async fn restore_recovered_run(
         &mut self,
         record: &RecoveryRecord,
@@ -6107,6 +6118,13 @@ where
                         issue_id.clone(),
                         current_execution.release(observed_at, ReleaseReason::Cancelled, None)?,
                     );
+                } else if recovered_run.normal_retry_count > 0 {
+                    self.recover_interrupted_retry(
+                        current_execution.issue(),
+                        recovered_run.normal_retry_count,
+                        observed_at,
+                    )
+                    .await?;
                 }
                 return Ok(());
             }
@@ -6386,6 +6404,13 @@ where
         Ok(execution)
     }
 
+    fn stopping_blocked_recovery(&self, execution: &IssueExecution) -> bool {
+        execution
+            .current_run()
+            .and_then(|run| self.worker_metadata.get(&run.worker_id))
+            .is_some_and(|metadata| metadata.blocked_recovery_stop.is_some())
+    }
+
     async fn stop_blocked_recovery(
         &mut self,
         issue_id: &IssueId,
@@ -6416,6 +6441,13 @@ where
                     .release(observed_at, ReleaseReason::TrackerInactive, None)?
                     .reopen(observed_at)?
             };
+            if !cancelled && run.normal_retry_count > 0 {
+                let issue = execution.issue().clone();
+                self.insert_execution(issue_id.clone(), execution);
+                return self
+                    .recover_interrupted_retry(&issue, run.normal_retry_count, observed_at)
+                    .await;
+            }
         }
         self.insert_execution(issue_id.clone(), execution);
         Ok(())
@@ -6430,11 +6462,7 @@ where
             return Ok(());
         };
         // The blocked recovery path already tried once on this poll.
-        if execution
-            .current_run()
-            .and_then(|run| self.worker_metadata.get(&run.worker_id))
-            .is_some_and(|metadata| metadata.blocked_recovery_stop.is_some())
-        {
+        if self.stopping_blocked_recovery(&execution) {
             self.insert_execution(issue_id.clone(), execution);
             return Ok(());
         }
@@ -6936,18 +6964,16 @@ where
             return Ok(());
         }
 
-        let identifiers = ready
-            .iter()
-            .map(|issue| issue.identifier.clone())
-            .collect::<Vec<_>>();
-        if identifiers.is_empty() {
-            return Ok(());
-        }
-        let batch_size = available_capacity.max(1);
-        for identifier_batch in identifiers.chunks(batch_size) {
+        let mut batches = ready.chunks(available_capacity);
+        let mut individual = [].chunks(1);
+        while let Some(batch) = individual.next().or_else(|| batches.next()) {
+            let identifiers = batch
+                .iter()
+                .map(|issue| issue.identifier.clone())
+                .collect::<Vec<_>>();
             let mut detailed_by_identifier = match self
                 .tracker
-                .issues_by_identifiers(identifier_batch)
+                .issues_by_identifiers(&identifiers)
                 .await
             {
                 Ok(issues) => issues
@@ -6959,10 +6985,15 @@ where
                         return Ok(());
                     }
                     if T::error_category(&error) == Some(TrackerErrorCategory::NotFound) {
-                        warn!(
-                            "skipping dispatch discovery because selected issue details were not found"
-                        );
-                        return Ok(());
+                        if let [missing] = batch {
+                            self.deferred_dispatch_ids
+                                .insert(IssueId::new(&missing.id)?);
+                            warn!(identifier = %missing.identifier, "deferring missing dispatch candidate");
+                        } else {
+                            // Linear rejects the entire batch for one missing issue. Retry each once.
+                            individual = batch.chunks(1);
+                        }
+                        continue;
                     }
                     return Err(SchedulerError::Tracker {
                         detail: error.to_string(),
@@ -6971,10 +7002,7 @@ where
             };
 
             let mut detailed = Vec::new();
-            for summary in ready
-                .iter()
-                .filter(|summary| identifier_batch.contains(&summary.identifier))
-            {
+            for summary in batch {
                 let key = summary.identifier.to_ascii_uppercase();
                 let Some(detailed_issue) = detailed_by_identifier.remove(&key) else {
                     warn!(
@@ -8366,6 +8394,11 @@ where
             .executions
             .iter()
             .filter_map(|(issue_id, execution)| {
+                // Recovery already owns the stop. A stall retry would replace
+                // a pending cancellation and send a second interrupt this poll.
+                if self.stopping_blocked_recovery(execution) {
+                    return None;
+                }
                 let absolute_timeout = self
                     .hierarchy_state
                     .parent_integrations

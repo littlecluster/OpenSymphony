@@ -52,12 +52,14 @@ def verify_checkout(commit, seed)
     abort 'Cannot verify checkout' unless status.success?
     out.strip
   end
-  # Compare files using the trusted seed's Git index. A reused workspace
-  # can mark a file "skip-worktree" and hide edits from its own git status.
+  # Verify the seed index before using it to check the workspace. Only H is a
+  # normal tracked file. Skip-worktree and assume-unchanged can hide edits.
   abort 'Expected a clean checkout of the verified commit' unless
     File.directory?('.git') && !File.symlink?('.git') &&
     git.call('-C', seed, 'rev-parse', '--verify', 'refs/heads/develop^{commit}') == commit &&
     git.call('-C', seed, 'rev-parse', '--verify', 'HEAD^{commit}') == commit &&
+    git.call('-C', seed, 'diff-index', '--cached', '--quiet', commit, '--').empty? &&
+    git.call('-C', seed, 'ls-files', '-v', '-z').split("\0").all? { |entry| entry.start_with?('H ') } &&
     git.call('rev-parse', '--verify', 'HEAD^{commit}') == commit &&
     git.call('diff-index', '--cached', '--quiet', 'HEAD', '--').empty? &&
     git.call("--git-dir=#{seed}/.git", "--work-tree=#{Dir.pwd}",

@@ -143,13 +143,14 @@ Current implementation:
 - `cargo test --locked --lib --test scheduler canceled_blocker` checks that
   cancelling an explicit prerequisite keeps dependent work blocked across
   tracker refresh, retry and restart, including custom state names.
-- `cargo test --locked --test scheduler blocked_recovery_retries_stops`
-  simulates a stop timeout with stall detection disabled. Recovery retries
-  the stop and keeps operator-cancelled work from starting again.
+- `cargo test --locked --test scheduler blocked_recovery_` simulates
+  two stop timeouts with stall detection on and off. Recovery sends one
+  stop per poll, preserves cancellations and retains spent retry attempts.
 - `cargo test --locked --test scheduler cached_dispatch` checks that a newly
   cancelled link, a missing detail response or a rate limit prevents a worker
   starting between discovery passes. It also checks that completing the
-  prerequisite restores eligibility.
+  prerequisite restores eligibility, even while the worker slots are full.
+  A missing ticket in a batch must leave unrelated tickets eligible.
 - the memory scope and terminal capture tests cover parent grants across exact descendants, denial of unrelated repositories and work items, parent runtime-envelope capture, and preservation of every verified repository commit
 - `cargo test --lib orchestrator_run::backends::tests` covers runtime workspace-manifest recovery, in-flight run detection from `run.json`, and launch-path failure handling in the concrete CLI adapter
 - `cargo test --test workspace_manager` covers durable checkout/staging ownership-marker sweeps, preservation of foreign generation-shaped directories and staging content, receipt-owned recovery, and the retry verification mode that permits legitimate worker changes while retaining checkout provenance checks

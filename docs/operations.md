@@ -461,12 +461,16 @@ Operational implications:
   If a blocked worker may still be running after restart, its slot stays
   occupied until the service confirms it has stopped. A timeout triggers
   another stop request on the next poll. An operator cancellation stays
-  in effect even if the prerequisite is later completed.
+  in effect even if the prerequisite is later completed. Restarting does
+  not reset the retry allowance for an interrupted retry.
 - `opensymphony run` keeps its local worker/snapshot tick every 5s, while
   Linear reads use cheaper internal cadences: running state every 30s,
   dispatch discovery every 60s, terminal cleanup every 5 minutes, and full
   issue details hourly after startup. Before launching work from a previous
   poll, the scheduler requests fresh details for the selected tickets.
+  A missing ticket, a move out of the project or a change to an inactive
+  state can leave a cached candidate out of scope. The scheduler waits
+  for rediscovery before looking it up again. Other tickets can continue.
   `OPENSYMPHONY_RUNNING_STATE_REFRESH_MS` overrides the running-state cadence
   with a positive millisecond value for local diagnostics and process-level
   tests; invalid values are ignored with a warning. Leave it unset against

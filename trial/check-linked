@@ -213,6 +213,17 @@ Dir.mktmpdir('linked-') do |dir|
     File.write('.opensymphony.after_create.json', '{}')
   end
   start.call(dependent, one)
+  # Neither staged bytes nor hidden index entries in the seed may vouch for a changed workspace.
+  File.write(File.join(seed, 'slot.txt'), "unverified slot check\n")
+  expect(env, true, '', 'git', '-C', seed, 'add', 'slot.txt')
+  FileUtils.cp(File.join(seed, 'slot.txt'), dependent)
+  start.call(dependent, one, 'checkout')
+  expect(env, true, '', 'git', '-C', seed, 'restore', '--staged', '--worktree', 'slot.txt')
+  %w[skip-worktree assume-unchanged].each do |flag|
+    expect(env, true, '', 'git', '-C', seed, 'update-index', "--#{flag}", 'slot.txt')
+    start.call(dependent, one, 'checkout')
+    expect(env, true, '', 'git', '-C', seed, 'update-index', "--no-#{flag}", 'slot.txt')
+  end
   File.write(File.join(dependent, 'slot.txt'), "old slot check\n")
   start.call(dependent, one, 'checkout')
   expect(env, true, '', 'git', '-C', dependent, 'update-index', '--skip-worktree', 'slot.txt')
@@ -221,5 +232,5 @@ Dir.mktmpdir('linked-') do |dir|
   start.call(dependent, one)
   queue.call([successor])
   start.call(dependent, one, 'blocking link')
-  puts 'Fresh and reused checkouts passed at the verified commit. Missing or wrong links, cancellation, incomplete work, missing evidence, changed settings and stale or dirty code blocked.'
+  puts 'Fresh and reused checkouts passed at the verified commit. Missing or wrong links, cancellation, incomplete work, missing evidence, changed settings, staged or hidden seed entries and dirty code blocked.'
 end
