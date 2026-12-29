@@ -345,12 +345,7 @@ fn map_issue(
         runtime_seconds,
         blocked: repository_binding_blocked
             || hierarchy_blocked.is_some()
-            || issue.issue.blocked_by.iter().any(|blocker| {
-                blocker
-                    .state
-                    .as_deref()
-                    .is_none_or(|state| !is_terminal_state(terminal_states, state))
-            })
+            || issue.issue.has_incomplete_blockers()
             || (!issue.issue.sub_issues.is_empty()
                 && issue
                     .issue

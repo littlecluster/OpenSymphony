@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use super::{IssueId, IssueIdentifier, RepositoryBindingOutcome, TimestampMs, TrackerStateId};
+use super::{
+    IssueId, IssueIdentifier, RepositoryBindingOutcome, TimestampMs, TrackerIssueStateKind,
+    TrackerStateId,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +25,8 @@ pub struct BlockerRef {
     pub id: Option<IssueId>,
     pub identifier: Option<IssueIdentifier>,
     pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_kind: Option<TrackerIssueStateKind>,
     pub created_at: Option<TimestampMs>,
     pub updated_at: Option<TimestampMs>,
 }
@@ -62,4 +67,12 @@ pub struct NormalizedIssue {
     pub sub_issues: Vec<IssueRef>,
     pub created_at: Option<TimestampMs>,
     pub updated_at: Option<TimestampMs>,
+}
+
+impl NormalizedIssue {
+    pub fn has_incomplete_blockers(&self) -> bool {
+        self.blocked_by
+            .iter()
+            .any(|blocker| blocker.state_kind != Some(TrackerIssueStateKind::Completed))
+    }
 }

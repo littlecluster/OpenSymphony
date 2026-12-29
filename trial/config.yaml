@@ -1,0 +1,11 @@
+target_repo: .
+linear:
+  enabled: true
+control_plane:
+  bind: 127.0.0.1:0
+# Required by the static doctor parser. WORKFLOW.md selects Codex.
+openhands: {}
+memory:
+  auto_capture: false
+  auto_archive: false
+  serve: false

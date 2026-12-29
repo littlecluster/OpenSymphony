@@ -38,7 +38,7 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-use super::filter_issues_for_dispatch;
+use super::selection::{blockers_completed, filter_issues_for_dispatch};
 use super::{DispatchPolicy, IssueDispatchLedger, TokenCounters};
 use super::{
     DurableOrchestratorState, HierarchyBlockedReason, HierarchySnapshot, LeaseRecord,
@@ -477,11 +477,20 @@ pub struct WorkerInterruptAcknowledgement {
     pub timed_out: bool,
 }
 
+struct PendingParentStop {
+    run: RunAttempt,
+    reason: Option<HarnessInterruptReason>,
+    stopped_at: TimestampMs,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkerMetadata {
     issue_id: IssueId,
     harness_kind: Option<String>,
     dry_run: bool,
+    // A worker from before restart can still be live without a local task
+    // to send us a Finished event. Keep its slot until the stop is confirmed.
+    blocked_recovery_stop: Option<HarnessInterruptReason>,
 }
 
 impl WorkerMetadata {
@@ -490,6 +499,7 @@ impl WorkerMetadata {
             issue_id,
             harness_kind,
             dry_run: false,
+            blocked_recovery_stop: None,
         }
     }
 
@@ -821,6 +831,14 @@ pub trait WorkspaceBackend {
         Ok(())
     }
 
+    async fn persist_recovered_cancellation(
+        &mut self,
+        _workspace: &WorkspaceRecord,
+        _worker_id: &WorkerId,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     fn retain_failed_workspaces(&self) -> bool {
         false
     }
@@ -999,6 +1017,8 @@ pub struct Scheduler<T, W, M> {
     hierarchy_state_dirty: bool,
     durable_state_loaded: bool,
     pending_retry_persistence: BTreeMap<IssueId, RetryEntry>,
+    pending_parent_stops: BTreeMap<IssueId, PendingParentStop>,
+    pending_cancellations: Vec<(WorkspaceRecord, WorkerId)>,
     pending_retry_exhaustion_persistence: BTreeMap<IssueId, RetryExhaustionRecord>,
     pending_finished_updates: BTreeMap<IssueId, (IssueExecution, WorkerOutcomeRecord)>,
     pending_recovery: Option<Vec<RecoveryRecord>>,
@@ -1010,6 +1030,8 @@ pub struct Scheduler<T, W, M> {
     last_poll_at: Option<TimestampMs>,
     last_running_state_refresh_at: Option<TimestampMs>,
     last_dispatch_discovery_at: Option<TimestampMs>,
+    /// Candidates confirmed missing, inactive or out of scope by a detail read.
+    deferred_dispatch_ids: HashSet<IssueId>,
     last_wait_observation_at: Option<TimestampMs>,
     wait_observation_blocked_until: Option<TimestampMs>,
     /// Finished issues whose tracker state could not be read at run end.
@@ -1057,6 +1079,8 @@ where
             hierarchy_state_dirty: false,
             durable_state_loaded: false,
             pending_retry_persistence: BTreeMap::new(),
+            pending_parent_stops: BTreeMap::new(),
+            pending_cancellations: Vec::new(),
             pending_retry_exhaustion_persistence: BTreeMap::new(),
             pending_finished_updates: BTreeMap::new(),
             pending_recovery: None,
@@ -1068,6 +1092,7 @@ where
             last_poll_at: None,
             last_running_state_refresh_at: None,
             last_dispatch_discovery_at: None,
+            deferred_dispatch_ids: HashSet::new(),
             last_wait_observation_at: None,
             wait_observed_at: BTreeMap::new(),
             wait_observation_blocked_until: None,
@@ -2493,12 +2518,7 @@ where
                 {
                     format!("Parent integration pending ({reason})")
                 }
-                _ if item.issue.blocked_by.iter().any(|b| {
-                    b.state
-                        .as_deref()
-                        .is_none_or(|s| !matches_state_name(s, &self.config.terminal_states))
-                }) =>
-                {
+                _ if item.issue.has_incomplete_blockers() => {
                     "Waiting for dependency completion".to_owned()
                 }
                 _ if item
@@ -2702,6 +2722,11 @@ where
             self.record_full_detail_refresh(observed_at);
             self.bootstrap_recovery(&tracker_snapshot, observed_at)
                 .await?;
+            // Startup errors exit the CLI. Keep this write queued instead,
+            // since tick must save it successfully before dispatching.
+            if let Err(error) = self.flush_pending_cancellations().await {
+                warn!(%error, "retrying recovered cancellation on the next tick");
+            }
             self.reconcile_tracker_state(&tracker_snapshot, observed_at)
                 .await?;
         }
@@ -2733,6 +2758,25 @@ where
         observed_at: TimestampMs,
     ) -> Result<OrchestratorSnapshot, SchedulerError> {
         self.load_recovery_state().await?;
+        // These workers already stopped. Retry only the saved outcome, using
+        // the original stop time even if several polls failed to persist it.
+        while let Some((id, stop)) = self.pending_parent_stops.pop_first() {
+            if let Some(execution) = self.executions.get(&id).cloned() {
+                self.finish_blocked_recovery(execution, &stop.run, stop.reason, stop.stopped_at)
+                    .await?;
+            }
+        }
+        let stopping: Vec<_> = self
+            .worker_metadata
+            .values()
+            .filter(|m| m.blocked_recovery_stop.is_some())
+            .map(|m| m.issue_id.clone())
+            .collect();
+        for id in stopping {
+            self.stop_blocked_recovery(&id, observed_at).await?;
+        }
+        // A terminal refresh can remove the workspace that holds the stop.
+        self.flush_pending_cancellations().await?;
         self.flush_pending_retry_persistence().await?;
         self.flush_pending_retry_exhaustion_persistence().await?;
         let retain_failed = self.workspace.retain_failed_workspaces();
@@ -2901,6 +2945,9 @@ where
             }
         }
 
+        // Recovery can also complete during this tick, after its first flush.
+        self.flush_pending_cancellations().await?;
+        let discovered = dispatch_candidates.is_some();
         if let Some(candidates) = dispatch_candidates {
             match candidates {
                 DispatchCandidates::Full {
@@ -2927,10 +2974,15 @@ where
         {
             self.refresh_running_issue_states(observed_at).await?;
         }
-        let known_candidates = self.known_dispatch_candidates(observed_at);
-        if !known_candidates.is_empty() {
-            self.dispatch_ready_issues(&known_candidates, observed_at, None)
-                .await?;
+        // Between discovery passes a free slot, wake-up or retry can make an
+        // old candidate runnable. The cache can nominate it, but only current
+        // details can confirm its project, state and prerequisites.
+        if !discovered && !self.linear_cooldown_active(observed_at) {
+            let candidates = self.known_dispatch_candidates(observed_at);
+            if !candidates.is_empty() {
+                self.dispatch_summary_candidates(&candidates, observed_at)
+                    .await?;
+            }
         }
         if self.hierarchy_state_dirty {
             self.persist_orchestrator_state().await?;
@@ -3853,6 +3905,13 @@ where
     ) -> Result<Option<Vec<TrackerIssueSummary>>, SchedulerError> {
         match self.tracker.candidate_issue_summaries().await {
             Ok(active) => {
+                // Refresh even with no free slots. A blocker may have completed
+                // or been removed since the previous discovery.
+                for summary in &active {
+                    let id = IssueId::new(&summary.id)?;
+                    self.deferred_dispatch_ids.remove(&id);
+                    self.refresh_cached_blockers(&id, &summary.blocked_by)?;
+                }
                 self.last_dispatch_discovery_at = Some(observed_at);
                 Ok(Some(active))
             }
@@ -3869,6 +3928,7 @@ where
     }
 
     fn record_full_detail_refresh(&mut self, observed_at: TimestampMs) {
+        self.deferred_dispatch_ids.clear();
         self.last_running_state_refresh_at = Some(observed_at);
         self.last_dispatch_discovery_at = Some(observed_at);
         self.last_terminal_refresh_at = Some(observed_at);
@@ -4768,7 +4828,12 @@ where
                 // the live tracker binding, discard the old workspace before
                 // restoring the retry so the replacement is materialized by
                 // the normal dispatch path.
-                if recovered_run.is_none() && recovered_workspace.is_some() && binding_changed {
+                if recovered_run.is_none()
+                    && recovered_workspace.is_some()
+                    && binding_changed
+                    && !(record.cancelled_run
+                        && record.interrupt_reason == Some(HarnessInterruptReason::OperatorCancel))
+                {
                     self.release_stale_binding_leases(
                         &record.issue,
                         recovered_workspace
@@ -4788,8 +4853,16 @@ where
                 self.upsert_active_execution(normalized.clone(), observed_at, recovered_workspace)?;
                 if record.had_in_flight_run {
                     if recovered_run.is_some() {
-                        self.restore_recovered_run(&record, recovered_run, observed_at)
-                            .await?;
+                        if let Err(error) = self
+                            .restore_recovered_run(&record, recovered_run, observed_at)
+                            .await
+                        {
+                            if !self.pending_parent_stops.contains_key(&issue_id) {
+                                return Err(error);
+                            }
+                            warn!(%issue_id, %error, "retrying stopped parent save on the next tick");
+                            continue;
+                        }
                         if binding_changed {
                             self.supersede_binding(
                                 issue_id.clone(),
@@ -4803,30 +4876,13 @@ where
                             self.retry_recovered_interrupt(&issue_id, observed_at)
                                 .await?;
                         }
-                    } else if self.retry_limit_reached(record.normal_retry_count) {
-                        self.persist_retry_exhaustion(&record.issue, record.normal_retry_count)
-                            .await?;
-                        self.mark_recovered_retry_exhausted(
-                            &issue_id,
+                    } else {
+                        self.recover_interrupted_retry(
+                            &normalized,
                             record.normal_retry_count,
                             observed_at,
-                        )?;
-                    } else {
-                        let normal_retry_count = record.normal_retry_count.saturating_add(1);
-                        let retry = RetryEntry {
-                            issue_id: normalized.id.clone(),
-                            identifier: normalized.identifier.clone(),
-                            attempt: RetryAttempt::new(normal_retry_count)?,
-                            normal_retry_count,
-                            scheduled_at: observed_at,
-                            due_at: observed_at,
-                            reason: RetryReason::Reconciliation,
-                            error: None,
-                        };
-                        let execution = self
-                            .remove_execution(&issue_id)
-                            .expect("active recovery execution should be present");
-                        self.insert_execution(issue_id.clone(), execution.restore_retry(retry)?);
+                        )
+                        .await?;
                     }
                 } else if record.cancelled_run && !record.pending_retry {
                     let execution = self
@@ -5231,6 +5287,11 @@ where
                 .executions
                 .get(&normalized.id)
                 .filter(|execution| retry_exhausted_release(execution))
+                .filter(|_| {
+                    !self
+                        .pending_retry_exhaustion_persistence
+                        .contains_key(&normalized.id)
+                })
                 .and_then(|execution| execution.workspace().cloned());
             if let Some(workspace) = retry_cleanup_workspace
                 && !self.workspace.retain_failed_workspaces()
@@ -5485,30 +5546,51 @@ where
             .is_none_or(|retry| confirmed_at >= Some(retry.scheduled_at))
     }
 
-    fn known_dispatch_candidates(&self, observed_at: TimestampMs) -> Vec<TrackerIssue> {
+    fn known_dispatch_candidates(&self, observed_at: TimestampMs) -> Vec<TrackerIssueSummary> {
         self.executions
             .values()
             .filter(|execution| {
-                if execution.issue().state.category != IssueStateCategory::Active {
+                !self.deferred_dispatch_ids.contains(&execution.issue().id)
+                    && (execution.status() == SchedulerStatus::Unclaimed
+                        || (self.retry_is_due(execution, observed_at)
+                            && self.retry_state_is_confirmed(execution)))
+            })
+            .filter(|execution| {
+                let issue = execution.issue();
+                if issue.state.category != IssueStateCategory::Active {
                     return false;
                 }
-                if execution.issue().sub_issues.is_empty()
-                    && self.parent_issue_ids.contains(&execution.issue().id)
+                if issue.sub_issues.is_empty() && self.parent_issue_ids.contains(&issue.id) {
+                    return false;
+                }
+                // Only a repair in progress can launch without the complete
+                // parent-child links from a full tracker refresh.
+                if !issue.sub_issues.is_empty() && self.parent_repair_cycle(&issue.id).is_none() {
+                    return false;
+                }
+                // Discovery still sees label and state changes. Between passes
+                // only fetch details if this issue could use a worker slot.
+                if issue
+                    .repository_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.resolved_binding().is_none())
                 {
                     return false;
                 }
-                match execution.status() {
-                    SchedulerStatus::Unclaimed => true,
-                    SchedulerStatus::RetryQueued => {
-                        self.retry_is_due(execution, observed_at)
-                            && self.retry_state_is_confirmed(execution)
-                    }
-                    SchedulerStatus::Released
-                    | SchedulerStatus::Claimed
-                    | SchedulerStatus::Running => false,
+                let state = normalized_state_name(&issue.state.name);
+                if state_limit_for(&self.config.max_concurrent_agents_by_state, &state).is_some_and(
+                    |limit| self.running_count_for_normalized_state(&state) >= limit as usize,
+                ) {
+                    return false;
                 }
+                // Parked issues already have their own observation cadence.
+                !self.issue_wait(&issue.id).is_some_and(|wait| {
+                    wait.tracker_state == state
+                        && wait.wake_at.is_none_or(|wake_at| wake_at > observed_at)
+                })
             })
             .map(|execution| tracker_issue_from_normalized(execution.issue()))
+            .map(tracker_issue_summary_from_issue)
             .collect()
     }
 
@@ -5648,6 +5730,23 @@ where
         observed_at: TimestampMs,
         retain_workspace: bool,
     ) -> Result<(), SchedulerError> {
+        // A new repository cannot override a stop or delete the only
+        // durable record of an operator cancellation for this ticket.
+        if self.executions.get(&issue_id).is_some_and(|execution| {
+            self.stopping_blocked_recovery(execution)
+                || matches!(
+                    execution.state(),
+                    crate::opensymphony_orchestrator::SchedulerState::Released {
+                        reason: ReleaseReason::Cancelled,
+                        ..
+                    }
+                )
+        }) || self
+            .pending_retry_exhaustion_persistence
+            .contains_key(&issue_id)
+        {
+            return Ok(());
+        }
         let Some(mut execution) = self.remove_execution(&issue_id) else {
             self.insert_execution(issue_id, IssueExecution::new(replacement, observed_at));
             return Ok(());
@@ -5785,6 +5884,11 @@ where
         issue: &NormalizedIssue,
     ) -> Option<(IssueId, IssueExecution, RunAttempt, String)> {
         let existing = self.executions.get(&issue.id)?;
+        // Recovery already owns the stop. A second interrupt could replace
+        // the operator's cancellation with a request to resume merging.
+        if self.stopping_blocked_recovery(existing) {
+            return None;
+        }
         let retrying_failed_merging_interrupt = existing.interrupt().is_some_and(|interrupt| {
             interrupt.command.reason == HarnessInterruptReason::TrackerMergingSupersedesHumanReview
                 && matches!(
@@ -6024,6 +6128,34 @@ where
         Ok(changed)
     }
 
+    async fn recover_interrupted_retry(
+        &mut self,
+        issue: &NormalizedIssue,
+        consumed: u32,
+        observed_at: TimestampMs,
+    ) -> Result<(), SchedulerError> {
+        if self.retry_limit_reached(consumed) {
+            self.persist_retry_exhaustion(issue, consumed).await?;
+            return self.mark_recovered_retry_exhausted(&issue.id, consumed, observed_at);
+        }
+        let normal_retry_count = consumed.saturating_add(1);
+        let retry = RetryEntry {
+            issue_id: issue.id.clone(),
+            identifier: issue.identifier.clone(),
+            attempt: RetryAttempt::new(normal_retry_count)?,
+            normal_retry_count,
+            scheduled_at: observed_at,
+            due_at: observed_at,
+            reason: RetryReason::Reconciliation,
+            error: None,
+        };
+        let execution = self
+            .remove_execution(&issue.id)
+            .expect("active recovery execution should be present");
+        self.insert_execution(issue.id.clone(), execution.restore_retry(retry)?);
+        Ok(())
+    }
+
     async fn restore_recovered_run(
         &mut self,
         record: &RecoveryRecord,
@@ -6055,23 +6187,9 @@ where
             .map_or((false, false), |ledger| {
                 (ledger.is_launching(), ledger.wait.is_some())
             });
-        if (interrupted_launch || parked)
-            && !self.admit_model_run(current_execution.issue(), observed_at)
-        {
-            warn!(issue_id = %issue_id, "not reattaching a recovered worker to a parked issue");
-            // Its turn may still be running. Until the harness confirms the
-            // stop, the run stays tracked and later passes repeat the request.
-            if self.worker.recovered_run_may_be_live(record) {
-                self.stop_recovered_run_before_workspace_removal(
-                    record,
-                    &recovered_run,
-                    record.harness_kind.as_deref(),
-                    observed_at,
-                )
-                .await?;
-            }
-            return Ok(());
-        }
+        let blocked = ((interrupted_launch || parked)
+            && !self.admit_model_run(current_execution.issue(), observed_at))
+            || current_execution.issue().has_incomplete_blockers();
         let recovered_binding = recovered_run
             .repository_binding
             .clone()
@@ -6111,11 +6229,32 @@ where
                 .and_then(RepositoryBindingOutcome::resolved_binding)
                 .cloned()
         }));
+        if blocked {
+            warn!(issue_id = %issue_id, "not reattaching a recovered worker to a blocked issue");
+            if !self.worker.recovered_run_may_be_live(record) {
+                return self
+                    .finish_blocked_recovery(current_execution, &run, interrupt_reason, observed_at)
+                    .await;
+            }
+        }
+        execution = Self::claim_recovered_run(execution, &run)?;
+        if blocked {
+            let execution = execution.start_running(
+                observed_at,
+                effective_stall_timeout(self.config.stall_timeout_ms),
+                Some(recovered_run.conversation),
+            )?;
+            let mut metadata = WorkerMetadata::new(issue_id.clone(), harness_kind);
+            metadata.blocked_recovery_stop =
+                Some(interrupt_reason.unwrap_or(HarnessInterruptReason::SchedulerAbort));
+            self.worker_metadata.insert(run.worker_id, metadata);
+            self.insert_execution(issue_id.clone(), execution);
+            return self.stop_blocked_recovery(issue_id, observed_at).await;
+        }
         let route = recovered_route(
             decide_issue_route(&recovery_issue, &self.config)?,
             harness_kind.as_deref(),
         )?;
-        execution = Self::claim_recovered_run(execution, &run)?;
         let expected_parent_conversation_id = (!recovery_issue.sub_issues.is_empty())
             .then(|| {
                 self.hierarchy_state
@@ -6214,15 +6353,7 @@ where
         )?;
         execution.record_turn_started(observed_at)?;
         if let Some(reason) = interrupt_reason {
-            let expected_next_state = match reason {
-                HarnessInterruptReason::OperatorCancel => HarnessInterruptExpectedNextState::Paused,
-                HarnessInterruptReason::TrackerMergingSupersedesHumanReview => {
-                    HarnessInterruptExpectedNextState::CloseoutPending
-                }
-                HarnessInterruptReason::SchedulerAbort => {
-                    HarnessInterruptExpectedNextState::Released
-                }
-            };
+            let expected_next_state = interrupt_target(reason);
             execution.restore_interrupt_intent(
                 harness_kind
                     .clone()
@@ -6342,6 +6473,109 @@ where
         Ok(execution)
     }
 
+    fn stopping_blocked_recovery(&self, execution: &IssueExecution) -> bool {
+        self.pending_parent_stops
+            .contains_key(&execution.issue().id)
+            || execution
+                .current_run()
+                .and_then(|run| self.worker_metadata.get(&run.worker_id))
+                .is_some_and(|metadata| metadata.blocked_recovery_stop.is_some())
+    }
+
+    async fn stop_blocked_recovery(
+        &mut self,
+        issue_id: &IssueId,
+        observed_at: TimestampMs,
+    ) -> Result<(), SchedulerError> {
+        let Some(mut execution) = self.executions.get(issue_id).cloned() else {
+            return Ok(());
+        };
+        let Some(run) = execution.current_run().cloned() else {
+            return Ok(());
+        };
+        if self
+            .abort_worker(
+                &mut execution,
+                &run,
+                WorkerAbortReason::TrackerInactive,
+                observed_at,
+            )
+            .await?
+        {
+            let reason = execution
+                .interrupt()
+                .map(|interrupt| interrupt.command.reason);
+            return self
+                .finish_blocked_recovery(execution, &run, reason, observed_at)
+                .await;
+        }
+        self.insert_execution(issue_id.clone(), execution);
+        Ok(())
+    }
+
+    // Replace the in-flight marker only after the old turn is known to have
+    // stopped. A second restart must never reattach that turn.
+    async fn finish_blocked_recovery(
+        &mut self,
+        mut execution: IssueExecution,
+        run: &RunAttempt,
+        reason: Option<HarnessInterruptReason>,
+        observed_at: TimestampMs,
+    ) -> Result<(), SchedulerError> {
+        let issue_id = execution.issue().id.clone();
+        if self
+            .hierarchy_state
+            .parent_integrations
+            .contains_key(&issue_id)
+        {
+            let mut outcome = WorkerOutcomeRecord::from_run(
+                run,
+                WorkerOutcomeKind::Cancelled,
+                observed_at,
+                Some("recovered turn stopped while blocked".to_owned()),
+                None,
+            )
+            .with_harness_stopped();
+            if let Err(error) = self
+                .record_parent_worker_outcome(&issue_id, &execution, &mut outcome)
+                .await
+            {
+                if matches!(error, SchedulerError::Workspace { .. }) {
+                    self.insert_execution(issue_id.clone(), execution);
+                    self.pending_parent_stops.insert(
+                        issue_id,
+                        PendingParentStop {
+                            run: run.clone(),
+                            reason,
+                            stopped_at: observed_at,
+                        },
+                    );
+                }
+                return Err(error);
+            }
+        }
+        if reason == Some(HarnessInterruptReason::OperatorCancel) {
+            let workspace = execution.workspace().expect("recovered workspace").clone();
+            self.insert_execution(
+                issue_id,
+                execution.release(observed_at, ReleaseReason::Cancelled, None)?,
+            );
+            self.pending_cancellations
+                .push((workspace, run.worker_id.clone()));
+            return Ok(());
+        }
+        if execution.current_run().is_some() {
+            execution = execution
+                .release(observed_at, ReleaseReason::TrackerInactive, None)?
+                .reopen(observed_at)?;
+        }
+        let issue = execution.issue().clone();
+        self.insert_execution(issue_id.clone(), execution);
+        self.recover_interrupted_retry(&issue, run.normal_retry_count, observed_at)
+            .await?;
+        self.persist_retry_if_queued(&issue_id).await
+    }
+
     async fn retry_recovered_interrupt(
         &mut self,
         issue_id: &IssueId,
@@ -6350,6 +6584,11 @@ where
         let Some(mut execution) = self.remove_execution(issue_id) else {
             return Ok(());
         };
+        // The blocked recovery path already tried once on this poll.
+        if self.stopping_blocked_recovery(&execution) {
+            self.insert_execution(issue_id.clone(), execution);
+            return Ok(());
+        }
         let Some(interrupt) = execution.interrupt().cloned() else {
             self.insert_execution(issue_id.clone(), execution);
             return Ok(());
@@ -6805,6 +7044,33 @@ where
         self.persist_orchestrator_state().await
     }
 
+    fn refresh_cached_blockers(
+        &mut self,
+        id: &IssueId,
+        blockers: &[TrackerIssueBlocker],
+    ) -> Result<(), SchedulerError> {
+        if let Some(execution) = self.executions.get_mut(id) {
+            let blocked_by = normalize_blockers(blockers)?;
+            if execution.issue().blocked_by == blocked_by {
+                return Ok(());
+            }
+            let mut issue = execution.issue().clone();
+            issue.blocked_by = blocked_by;
+            execution.refresh_issue(issue)?;
+        }
+        Ok(())
+    }
+
+    fn defer_unclaimed_candidate(&mut self, id: &IssueId) {
+        if self
+            .executions
+            .get(id)
+            .is_some_and(|execution| execution.status() == SchedulerStatus::Unclaimed)
+        {
+            self.deferred_dispatch_ids.insert(id.clone());
+        }
+    }
+
     async fn dispatch_summary_candidates(
         &mut self,
         summaries: &[TrackerIssueSummary],
@@ -6821,18 +7087,16 @@ where
             return Ok(());
         }
 
-        let identifiers = ready
-            .iter()
-            .map(|issue| issue.identifier.clone())
-            .collect::<Vec<_>>();
-        if identifiers.is_empty() {
-            return Ok(());
-        }
-        let batch_size = available_capacity.max(1);
-        for identifier_batch in identifiers.chunks(batch_size) {
+        let mut batches = ready.chunks(available_capacity);
+        let mut individual = [].chunks(1);
+        while let Some(batch) = individual.next().or_else(|| batches.next()) {
+            let identifiers = batch
+                .iter()
+                .map(|issue| issue.identifier.clone())
+                .collect::<Vec<_>>();
             let mut detailed_by_identifier = match self
                 .tracker
-                .issues_by_identifiers(identifier_batch)
+                .issues_by_identifiers(&identifiers)
                 .await
             {
                 Ok(issues) => issues
@@ -6844,10 +7108,15 @@ where
                         return Ok(());
                     }
                     if T::error_category(&error) == Some(TrackerErrorCategory::NotFound) {
-                        warn!(
-                            "skipping dispatch discovery because selected issue details were not found"
-                        );
-                        return Ok(());
+                        if let [missing] = batch {
+                            self.deferred_dispatch_ids
+                                .insert(IssueId::new(&missing.id)?);
+                            warn!(identifier = %missing.identifier, "deferring missing dispatch candidate");
+                        } else {
+                            // Linear rejects the entire batch for one missing issue. Retry each once.
+                            individual = batch.chunks(1);
+                        }
+                        continue;
                     }
                     return Err(SchedulerError::Tracker {
                         detail: error.to_string(),
@@ -6856,10 +7125,7 @@ where
             };
 
             let mut detailed = Vec::new();
-            for summary in ready
-                .iter()
-                .filter(|summary| identifier_batch.contains(&summary.identifier))
-            {
+            for summary in batch {
                 let key = summary.identifier.to_ascii_uppercase();
                 let Some(detailed_issue) = detailed_by_identifier.remove(&key) else {
                     warn!(
@@ -6868,7 +7134,12 @@ where
                     );
                     continue;
                 };
+                if detailed_issue.id != summary.id {
+                    warn!(identifier = %summary.identifier, "skipping candidate whose tracker ID changed");
+                    continue;
+                }
                 if !tracker_issue_belongs_to_configured_project(&detailed_issue, &self.config) {
+                    self.defer_unclaimed_candidate(&IssueId::new(&summary.id)?);
                     warn!(
                         identifier = %detailed_issue.identifier,
                         "skipping dispatch candidate outside the configured tracker project"
@@ -6876,7 +7147,9 @@ where
                     continue;
                 }
                 let normalized = normalize_tracker_issue(&detailed_issue, &self.config)?;
+                self.refresh_cached_blockers(&normalized.id, &detailed_issue.blocked_by)?;
                 if normalized.state.category != IssueStateCategory::Active {
+                    self.defer_unclaimed_candidate(&normalized.id);
                     warn!(
                         identifier = %normalized.identifier,
                         state = %normalized.state.name,
@@ -8244,6 +8517,11 @@ where
             .executions
             .iter()
             .filter_map(|(issue_id, execution)| {
+                // Recovery already owns the stop. A stall retry would replace
+                // a pending cancellation and send a second interrupt this poll.
+                if self.stopping_blocked_recovery(execution) {
+                    return None;
+                }
                 let absolute_timeout = self
                     .hierarchy_state
                     .parent_integrations
@@ -8394,6 +8672,18 @@ where
         cleanup_terminal: bool,
         abort_reason: Option<WorkerAbortReason>,
     ) -> Result<(), SchedulerError> {
+        // Keep the last evidence until the deferred write succeeds. A later
+        // tracker refresh can then perform normal terminal cleanup.
+        if self
+            .pending_retry_exhaustion_persistence
+            .contains_key(&issue_id)
+            || self
+                .executions
+                .get(&issue_id)
+                .is_some_and(|e| self.stopping_blocked_recovery(e))
+        {
+            return Ok(());
+        }
         let Some(mut execution) = self.remove_execution(&issue_id) else {
             return Ok(());
         };
@@ -8645,11 +8935,21 @@ where
             .unwrap_or_else(|| "<unknown>".to_string());
         let mut remote_stopped = execution.conversation().is_none();
         if execution.conversation().is_some() {
+            let intent = self
+                .worker_metadata
+                .get(&run.worker_id)
+                .and_then(|m| m.blocked_recovery_stop)
+                .map(|saved| {
+                    execution
+                        .interrupt()
+                        .map_or(saved, |state| state.command.reason)
+                })
+                .unwrap_or(HarnessInterruptReason::SchedulerAbort);
             let (command, queued) = execution.request_interrupt(
                 harness_kind,
                 None,
-                HarnessInterruptReason::SchedulerAbort,
-                HarnessInterruptExpectedNextState::Released,
+                intent,
+                interrupt_target(intent),
                 observed_at,
             )?;
             self.persist_interrupt_intent(execution).await?;
@@ -9153,6 +9453,21 @@ where
             )?,
         };
         Ok(execution.queue_retry(retry, outcome)?)
+    }
+
+    // A confirmed stop has no worker left to interrupt. Retry only the
+    // manifest write before allowing any more dispatch or cleanup.
+    async fn flush_pending_cancellations(&mut self) -> Result<(), SchedulerError> {
+        while let Some((workspace, worker_id)) = self.pending_cancellations.last() {
+            self.workspace
+                .persist_recovered_cancellation(workspace, worker_id)
+                .await
+                .map_err(|error| SchedulerError::Workspace {
+                    detail: error.to_string(),
+                })?;
+            self.pending_cancellations.pop();
+        }
+        Ok(())
     }
 
     async fn flush_pending_retry_persistence(&mut self) -> Result<(), SchedulerError> {
@@ -10092,7 +10407,11 @@ where
     }
 
     async fn cleanup_retry_exhausted_workspace_if_ready(&mut self, issue_id: &IssueId) {
-        if self.workspace.retain_failed_workspaces() {
+        if self.workspace.retain_failed_workspaces()
+            || self
+                .pending_retry_exhaustion_persistence
+                .contains_key(issue_id)
+        {
             return;
         }
         let Some(workspace) = self
@@ -10419,6 +10738,24 @@ fn project_belongs_to_configured_project(
         })
 }
 
+fn normalize_blockers(
+    blockers: &[TrackerIssueBlocker],
+) -> Result<Vec<crate::opensymphony_domain::BlockerRef>, IdentifierError> {
+    blockers
+        .iter()
+        .map(|blocker| {
+            Ok(crate::opensymphony_domain::BlockerRef {
+                id: Some(IssueId::new(blocker.id.clone())?),
+                identifier: Some(IssueIdentifier::new(blocker.identifier.clone())?),
+                state: Some(blocker.state.name.clone()),
+                state_kind: Some(blocker.state.kind.clone()),
+                created_at: None,
+                updated_at: None,
+            })
+        })
+        .collect()
+}
+
 fn normalize_tracker_issue(
     issue: &TrackerIssue,
     config: &SchedulerConfig,
@@ -10451,19 +10788,7 @@ fn normalize_tracker_issue(
             None => None,
         },
         repository_binding,
-        blocked_by: issue
-            .blocked_by
-            .iter()
-            .map(|blocker| {
-                Ok(crate::opensymphony_domain::BlockerRef {
-                    id: Some(IssueId::new(blocker.id.clone())?),
-                    identifier: Some(IssueIdentifier::new(blocker.identifier.clone())?),
-                    state: Some(blocker.state.name.clone()),
-                    created_at: None,
-                    updated_at: None,
-                })
-            })
-            .collect::<Result<Vec<_>, SchedulerError>>()?,
+        blocked_by: normalize_blockers(&issue.blocked_by)?,
         sub_issues: issue
             .sub_issues
             .iter()
@@ -10576,6 +10901,16 @@ fn retry_reason_for_outcome(outcome: WorkerOutcomeKind) -> Option<RetryReason> {
         // Detached and CancelFailed are terminal: do not retry automatically because
         // the underlying OpenHands run may still be active and retrying would duplicate work.
         WorkerOutcomeKind::Detached | WorkerOutcomeKind::CancelFailed => None,
+    }
+}
+
+fn interrupt_target(reason: HarnessInterruptReason) -> HarnessInterruptExpectedNextState {
+    match reason {
+        HarnessInterruptReason::OperatorCancel => HarnessInterruptExpectedNextState::Paused,
+        HarnessInterruptReason::TrackerMergingSupersedesHumanReview => {
+            HarnessInterruptExpectedNextState::CloseoutPending
+        }
+        HarnessInterruptReason::SchedulerAbort => HarnessInterruptExpectedNextState::Released,
     }
 }
 
@@ -10723,7 +11058,10 @@ fn tracker_issue_from_normalized(issue: &NormalizedIssue) -> TrackerIssue {
                     id,
                     identifier: identifier.clone(),
                     title: identifier,
-                    state: tracker_issue_state_from_name(&state_name),
+                    state: tracker_issue_state_from_blocker(
+                        &state_name,
+                        blocker.state_kind.clone(),
+                    ),
                 })
             })
             .collect(),
@@ -10769,10 +11107,7 @@ fn should_dispatch_issue_summary(
     issue: &TrackerIssueSummary,
     terminal_states: &HashSet<String>,
 ) -> bool {
-    !issue
-        .blocked_by
-        .iter()
-        .any(|blocker| !blocker.is_terminal())
+    blockers_completed(&issue.blocked_by)
         && (issue.sub_issues.is_empty()
             || issue
                 .sub_issues
@@ -10784,8 +11119,11 @@ fn summary_priority_rank(issue: &TrackerIssueSummary) -> u8 {
     issue.priority.unwrap_or(u8::MAX)
 }
 
-fn tracker_issue_state_from_name(name: &str) -> TrackerIssueState {
-    let kind = tracker_state_kind_from_name(name);
+fn tracker_issue_state_from_blocker(
+    name: &str,
+    kind: Option<TrackerIssueStateKind>,
+) -> TrackerIssueState {
+    let kind = kind.unwrap_or_else(|| TrackerIssueStateKind::Unknown("unknown".to_owned()));
     TrackerIssueState {
         id: normalized_state_name(name),
         name: name.to_string(),

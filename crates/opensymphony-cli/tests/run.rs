@@ -1606,29 +1606,34 @@ async fn handle_graphql(
         }));
     }
 
-    let active_query = body["variables"]["stateNames"]
-        .as_array()
-        .is_some_and(|states| states.iter().any(|state| state == "In Progress"));
-    let human_review_query = body["variables"]["stateNames"]
-        .as_array()
-        .is_some_and(|states| states.iter().any(|state| state == "Human Review"));
-    let nodes = match mode {
-        MockLinearMode::ActiveInProgress if active_query => vec![linear_issue_node(
+    // The first dispatch after bootstrap rechecks the selected issue by identifier.
+    let issue = match mode {
+        MockLinearMode::ActiveInProgress => Some(linear_issue_node(
             "issue-429",
             "COE-429",
             "Codex approvals and cross-harness routing",
             "In Progress",
-        )],
-        MockLinearMode::HumanReviewThenMerging if human_review_query => vec![linear_issue_node(
+        )),
+        MockLinearMode::HumanReviewThenMerging => Some(linear_issue_node(
             "issue-492",
             "COE-492",
             "Merging Supersedes Human Review Polling",
             "Human Review",
-        )],
-        MockLinearMode::Empty
-        | MockLinearMode::ActiveInProgress
-        | MockLinearMode::HumanReviewThenMerging => Vec::new(),
+        )),
+        MockLinearMode::Empty => None,
     };
+    if query.contains("query IssueByIdentifier") {
+        let requested = &body["variables"]["identifier"];
+        let issue =
+            issue.filter(|node| node["identifier"] == *requested || node["id"] == *requested);
+        return Json(json!({ "data": { "issue": issue } }));
+    }
+
+    let states = body["variables"]["stateNames"].as_array();
+    let nodes = issue
+        .filter(|node| states.is_some_and(|names| names.contains(&node["state"]["name"])))
+        .into_iter()
+        .collect::<Vec<_>>();
     Json(json!({
         "data": {
             "issues": {

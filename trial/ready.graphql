@@ -1,0 +1,22 @@
+query ReadyForTrial($slug: String!) {
+  projects(first: 1, filter: {slugId: {eq: $slug}}) {
+    nodes {
+      id
+      name
+      slugId
+      issues(first: 100, filter: {state: {name: {eq: "Todo"}}}) {
+        nodes {
+          identifier
+          inverseRelations(first: 5) {
+            nodes {
+              type
+              issue { identifier project { id } state { name type } }
+            }
+            pageInfo { hasNextPage }
+          }
+        }
+        pageInfo { hasNextPage }
+      }
+    }
+  }
+}

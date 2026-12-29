@@ -1,0 +1,20 @@
+# Select the task before launching a trial. Keep changes as small as the
+# Ponytail skill permits without dropping tests or safety checks.
+profiles:
+  strong:   {model: gpt-6.3-astra, effort: high}
+  standard: {model: gpt-6.2-sol, effort: medium}
+tasks:
+  discover_paths: strong
+  decompose_tickets: strong
+  recommend_stack: strong
+  cross_path_change: strong
+  permissions_or_data_integrity: strong
+  independent_verification: strong
+  routine_implementation: standard
+  isolated_plan_edit: standard
+  render_from_template: no_model
+limits:
+  allowed_models: null
+  max_tokens_per_issue: null
+  journey_cost_usd: null
+  active_minutes: null
