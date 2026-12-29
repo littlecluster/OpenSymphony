@@ -5490,31 +5490,38 @@ where
         self.executions
             .values()
             .filter(|execution| {
-                if execution.issue().state.category != IssueStateCategory::Active {
+                execution.status() == SchedulerStatus::Unclaimed
+                    || (self.retry_is_due(execution, observed_at)
+                        && self.retry_state_is_confirmed(execution))
+            })
+            .filter(|execution| {
+                let issue = execution.issue();
+                if issue.state.category != IssueStateCategory::Active {
                     return false;
                 }
-                if execution.issue().sub_issues.is_empty()
-                    && self.parent_issue_ids.contains(&execution.issue().id)
+                if issue.sub_issues.is_empty() && self.parent_issue_ids.contains(&issue.id) {
+                    return false;
+                }
+                // Discovery still sees label and state changes. Between passes
+                // only fetch details if this issue could use a worker slot.
+                if issue
+                    .repository_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.resolved_binding().is_none())
                 {
                     return false;
                 }
-                // Parked issues already have their own observation cadence.
-                if self.issue_wait(&execution.issue().id).is_some_and(|wait| {
-                    wait.tracker_state == normalized_state_name(&execution.issue().state.name)
-                        && wait.wake_at.is_none_or(|wake_at| wake_at > observed_at)
-                }) {
+                let state = normalized_state_name(&issue.state.name);
+                if state_limit_for(&self.config.max_concurrent_agents_by_state, &state).is_some_and(
+                    |limit| self.running_count_for_normalized_state(&state) >= limit as usize,
+                ) {
                     return false;
                 }
-                match execution.status() {
-                    SchedulerStatus::Unclaimed => true,
-                    SchedulerStatus::RetryQueued => {
-                        self.retry_is_due(execution, observed_at)
-                            && self.retry_state_is_confirmed(execution)
-                    }
-                    SchedulerStatus::Released
-                    | SchedulerStatus::Claimed
-                    | SchedulerStatus::Running => false,
-                }
+                // Parked issues already have their own observation cadence.
+                !self.issue_wait(&issue.id).is_some_and(|wait| {
+                    wait.tracker_state == state
+                        && wait.wake_at.is_none_or(|wake_at| wake_at > observed_at)
+                })
             })
             .map(|execution| tracker_issue_from_normalized(execution.issue()))
             .map(tracker_issue_summary_from_issue)

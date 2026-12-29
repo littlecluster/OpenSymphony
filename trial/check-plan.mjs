@@ -26,14 +26,21 @@ const source = new Map(parts.map(([, id, text]) => [id, text]));
 // Show prerequisites before their dependants so a cycle or a missing ID fails here.
 const seen = new Set();
 for (const { id: section, title, work, lead, proof } of sections) {
-  if (!work) continue;
+  // Read the complete prerequisite field, never an ID prefix or a mention in the prose.
+  const fields = [...source.get(section).matchAll(/^\*\*[^*\n]+ · (Starting point|Requires [^*\n]+)\.\*\*/gm)];
+  if (!work) {
+    assert(!fields.length && !/^\S+-\d+ · /.test(title), `Missing work for ${section}.`);
+    continue;
+  }
   const { id, requires, inputs, merge, keep, risk } = work;
   assert(id && !seen.has(id) && title.startsWith(id + ' · ') && plan.includes('## ' + title + '\n'),
     `Missing, mismatched or duplicate ticket ID: ${id}`);
   assert(Array.isArray(requires) && new Set(requires).size === requires.length && requires.every(ref => seen.has(ref)),
     `${id} needs an earlier ticket for each prerequisite.`);
   const prerequisites = requires.length ? 'Requires ' + requires.join(', ') : 'Starting point';
-  for (const [field, answer] of Object.entries({ lead, inputs, prerequisites, proof, merge, keep, risk })) {
+  assert(fields.length === 1 && fields[0][1] === prerequisites,
+    `${id} needs matching prerequisites in the plan and walkthrough.`);
+  for (const [field, answer] of Object.entries({ lead, inputs, proof, merge, keep, risk })) {
     assert(typeof answer === 'string' && answer.trim() && source.get(section).includes(answer),
       `${id} needs a matching ${field} answer in the plan and walkthrough.`);
   }

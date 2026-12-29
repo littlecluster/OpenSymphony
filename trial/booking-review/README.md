@@ -37,7 +37,10 @@ stale evidence also need their own results.
 
 - `python3 -IB fixtures.py DIR` creates `rooms.db` and fictional Playwright
   sessions for Alex, Sam and an outsider. The helper checks the expected
-  Northbank slots, memberships, sessions and booking records.
+  Northbank slots, memberships, sessions and booking records. Both rows in
+  the two-booking test must store a UTC `created_at` time from that test.
+  To check the reviewer, remove the timestamp default and make the column
+  nullable in a disposable copy. The schema check must reject those saves.
 - `python3 -IB rooms.py DIR/rooms.db --port 0` prints its loopback URL
   as the first line. The app serves the room list at the root.
 - `GET /api/day` returns the current member, date, free slots and that

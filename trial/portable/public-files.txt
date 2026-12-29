@@ -1,6 +1,8 @@
 .gitignore
 AGENTS.md
+crates/opensymphony-cli/src/orchestrator_run/backends.rs
 crates/opensymphony-cli/src/orchestrator_run/snapshot.rs
+crates/opensymphony-cli/tests/run.rs
 crates/opensymphony-domain/src/issue.rs
 crates/opensymphony-openhands/src/session.rs
 crates/opensymphony-orchestrator/src/scheduler.rs
@@ -16,6 +18,7 @@ trial/booking-review/acceptance.cjs
 trial/booking-review/fixture-check.py
 trial/check-linked
 trial/check-plan.mjs
+trial/check-plan.test.mjs
 trial/codex
 trial/config.yaml
 trial/linked.md

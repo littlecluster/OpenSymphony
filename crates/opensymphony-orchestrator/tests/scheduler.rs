@@ -8955,6 +8955,11 @@ async fn per_state_capacity_releases_slot_after_worker_finishes() {
         .await
         .expect("finish tick should free the state slot for the next issue");
 
+    assert_eq!(
+        scheduler.tracker().detail_requests,
+        vec![vec!["COE-276".to_owned()]],
+        "freeing a slot requires fresh details for the next issue"
+    );
     assert_eq!(scheduler.worker().launches.len(), 2);
     assert_eq!(
         scheduler.worker().launches[1].issue.identifier.as_str(),
@@ -10919,6 +10924,11 @@ async fn per_state_capacity_limits_dispatches_even_when_multiple_issues_are_read
         Some("State capacity full (1/1)")
     );
     assert_eq!(unclaimed, 1);
+    scheduler
+        .tick(ts(150))
+        .await
+        .expect("state slot remains occupied");
+    assert!(scheduler.tracker().detail_requests.is_empty());
 }
 
 #[tokio::test]
@@ -11078,8 +11088,24 @@ async fn repository_binding_outcome_blocks_before_workspace_creation() {
         execution.issue().repository_binding,
         Some(RepositoryBindingOutcome::MissingBinding)
     ));
+    scheduler
+        .tick(ts(5_100))
+        .await
+        .expect("still missing a binding");
+    assert!(scheduler.tracker().detail_requests.is_empty());
     assert!(scheduler.workspace().ensured.is_empty());
     assert!(scheduler.worker().launches.is_empty());
+
+    scheduler.tracker_mut().active[0].labels = vec!["repo:one".into()];
+    scheduler
+        .tick(ts(60_100))
+        .await
+        .expect("discover a corrected binding");
+    assert_eq!(
+        scheduler.tracker().detail_requests,
+        vec![vec!["COE-548-MISSING".to_owned()]]
+    );
+    assert_eq!(scheduler.worker().launches.len(), 1);
 }
 
 #[tokio::test]

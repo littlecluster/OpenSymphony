@@ -38,11 +38,13 @@ its own control directory and does not require that wizard.
 ```sh
 cargo build --locked --bin opensymphony
 trial/mac profile decompose_tickets
+node --test trial/check-plan.test.mjs
 trial/check-linked
 ```
 
-The profile should print the Strong choice. The linked test uses disposable
-files and stand-ins for the tracker and scheduler. Neither command starts a
+The profile should print the Strong choice. The plan tests check that a review
+keeps every required ticket and prerequisite. The linked test uses disposable
+files and stand-ins for the tracker and scheduler. None of these commands starts a
 model turn. To use the independent example checks, install the repository
 dependencies with `npm ci` in the clean checkout and install the matching
 Chromium with `npx playwright install chromium`.

@@ -39,7 +39,8 @@ with sqlite3.connect(dbfile.as_uri()+'?mode=rw',uri=True) as db:
         assert any(f[3]=='member' for f in links)
         assert [("slot_id",)] in single or [i[1] for i in fields if i[5]]==['slot_id']
         assert db.execute('pragma foreign_key_check').fetchall()==[]
-        print(json.dumps({'columns':[i[1] for i in fields],'links':[(f[3],f[2]) for f in links], 'uniqueSlot':True}))
+        created = [row[0] for row in db.execute("select cast(strftime('%s', created_at) as integer) from bookings")]
+        print(json.dumps({'created':created,'links':[(f[3],f[2]) for f in links], 'uniqueSlot':True}))
     elif action=='fail':
         db.execute("""create trigger review_error after insert on bookings
                      begin select abs(-9223372036854775808); end""")

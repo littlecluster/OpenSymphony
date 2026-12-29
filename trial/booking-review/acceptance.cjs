@@ -570,8 +570,7 @@ test('A4/origin','Refuse cross-site writes, absent origin, mismatched host and p
   return 'Six mismatched or absent origin/host requests rejected, three read probes, unchanged access and zero writes.';
 });
 test('A4/schema','SQLite links to real slots and members, enforces unique slot, records creation time. One member can book both slots.',async()=>{
-  const schema=JSON.parse(change('schema'));
-  check(schema.columns.some(c=>/creat|timestamp|booked_at/i.test(c)),'Missing creation time column');
+  const started=Math.floor(Date.now()/1000);
   for(const slot of [1,2]){
     const r=await post('alex',{slot_id:slot});safe(r);
     check(r.status===201,'Unexpected save '+r.status);
@@ -579,6 +578,10 @@ test('A4/schema','SQLite links to real slots and members, enforces unique slot, 
     check(row,'Missing member claim');receipt(JSON.parse(r.body),slot,row.reference);
   }
   const both=rows(2);
+  const schema=JSON.parse(change('schema'));
+  const finished=Math.floor(Date.now()/1000);
+  check(schema.created.length===2 && schema.created.every(t=>Number.isInteger(t) && t>=started && t<=finished),
+    'Both bookings need a creation time from this run');
   await day('alex',[],both);await day('sam',[]);
   const p=await open('alex');await visible(p,noSlots);
   for(const b of both)await booked(p,'alex',b.slot_id,b.reference);

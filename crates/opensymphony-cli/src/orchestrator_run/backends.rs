@@ -20353,13 +20353,13 @@ exit 64
         config.routing.harness_profile = Some("operator_early_finish".into());
         config.routing.model = None;
         config.routing.model_from_env = false;
+        let mut tracker_issue = sample_tracker_issue(&sample_issue());
+        tracker_issue
+            .project_slug
+            .clone_from(&config.tracker_project_slug);
         let notify = backend.operator_update_notify();
-        let mut scheduler = Scheduler::new(
-            OperatorTracker(sample_tracker_issue(&sample_issue())),
-            workspace,
-            backend,
-            config,
-        );
+        let mut scheduler =
+            Scheduler::new(OperatorTracker(tracker_issue), workspace, backend, config);
         let mut observed_at = now_timestamp().as_u64();
         dispatch_operator_worker(&mut scheduler, &mut observed_at).await;
         for _ in 0..10 {
