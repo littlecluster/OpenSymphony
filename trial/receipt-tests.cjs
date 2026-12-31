@@ -21,16 +21,13 @@ const builds = args.length ? [{ name: 'candidate', dir: resolve(args[0]), commit
     return { name, dir: join(trial, name + '-review/candidate'), commit: original.review.candidate.commit };
   });
 
-const root = join(trial, 'receipts');
-fs.mkdirSync(root, { recursive: true });
-const out = fs.mkdtempSync(join(root, 'run-'));
+const { out, report, write } = require('./booking-review/report.cjs')('receipts', join(trial, 'receipts'));
 const env = { PATH: process.env.PATH, LANG: 'en_US.UTF-8', HOME: out, GIT_CONFIG_NOSYSTEM: '1' };
-const report = {
-  started: new Date().toISOString(),
+Object.assign(report, {
   expected: 'Do not confirm a damaged receipt. Offer a read-only check that retrieves the original booking.',
   testSHA256: createHash('sha256').update(fs.readFileSync(__filename)).digest('hex'),
   node: process.version, playwright: require('playwright/package.json').version, results: []
-};
+});
 const run = (cwd, ...cmd) => execFileSync(cmd[0], cmd.slice(1), { cwd, env, encoding: 'utf8' }).trim();
 function verifyCheckout({ dir, commit }) {
   const git = (...args) => run(dir, 'git', ...args);
@@ -169,7 +166,8 @@ for (const build of builds) {
   for (const phase of ['save', 'recovery']) {
     for (const fault of ['missing-reference', 'wrong-time']) {
       test([build.name, phase, fault].join(' / '), async () => {
-        const result = { build: build.name, commit: build.commit, phase, fault, posts: 0, reads: 0, passed: false };
+        const tree = run(build.dir, 'git', 'rev-parse', 'HEAD^{tree}');
+        const result = { build: build.name, commit: build.commit, tree, phase, fault, posts: 0, reads: 0, passed: false };
         report.results.push(result);
         const tmp = fs.mkdtempSync(join(out, '.fixture-'));
         const data = join(tmp, 'day'), db = join(data, 'rooms.db');
@@ -217,7 +215,7 @@ after(async () => {
   const ran = report.results.length, expected = 4 * builds.length;
   report.counts = { expected, ran, passed, failed: ran - passed, skipped: expected - ran };
   report.cleanCheckouts = true;
-  fs.writeFileSync(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+  write();
   console.log('Private receipt evidence:', out);
   assert.equal(report.counts.ran, report.counts.expected, 'Missing receipt test');
 });

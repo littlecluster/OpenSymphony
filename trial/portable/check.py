@@ -7,6 +7,16 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 FILES = (HERE / 'public-files.txt').read_text(encoding='utf-8').splitlines()
+EXPLICIT_FILES = {
+    '.agents/skills/convert-tasks-to-linear/SKILL.md',
+    '.agents/skills/convert-tasks-to-linear/scripts/convert_tasks_to_linear.py',
+    '.agents/skills/convert-tasks-to-linear/tests/test_action_scope.py',
+    '.agents/skills/convert-tasks-to-linear/tests/test_publication.py',
+    '.agents/skills/linear/queries/project_planning_state.graphql',
+    '.agents/skills/linear/queries/project_task_graph_dependencies.graphql',
+    '.github/scripts/review_gate.py',
+    '.github/scripts/test_review_gate.py',
+}
 PATTERNS = {
     'personal home': r'/(Users|home)/(?!node\b)[\w.-]+|[a-z]:\\Users\\',
     'personal cache': r'[/\\]\.npm[/\\]_npx[/\\][a-f0-9]{8,}',
@@ -96,7 +106,7 @@ def main():
         return
     if not FILES or len(FILES) != len(set(FILES)) or any(
         not re.fullmatch(r'[\w./-]+', p) or '..' in p.split('/') or
-        not (p in ('.gitignore', 'AGENTS.md') or p.startswith(('trial/', 'crates/', 'docs/')))
+        not (p in ('.gitignore', 'AGENTS.md') or p in EXPLICIT_FILES or p.startswith(('trial/', 'crates/', 'docs/')))
         for p in FILES
     ):
         raise SystemExit('Invalid or duplicate manifest path')

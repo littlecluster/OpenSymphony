@@ -6,11 +6,21 @@ query ReadyForTrial($slug: String!) {
       slugId
       issues(first: 100, filter: {state: {name: {eq: "Todo"}}}) {
         nodes {
+          id
           identifier
+          title
+          description
+          team { id }
+          priority
+          estimate
+          labels(first: 100) {
+            nodes { id name }
+            pageInfo { hasNextPage }
+          }
           inverseRelations(first: 5) {
             nodes {
               type
-              issue { identifier project { id } state { name type } }
+              issue { id identifier title description project { id } state { name type } }
             }
             pageInfo { hasNextPage }
           }

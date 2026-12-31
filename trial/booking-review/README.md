@@ -24,14 +24,42 @@ access, interrupted requests, rollback, persistence, keyboard controls and
 status messages at desktop and simulated phone widths. Test real devices
 and spoken announcements separately.
 
-Find screenshots and `report.json` in the printed directory under
-`var/trial/booking-review/`. Keep them private. Require a zero exit,
+For a manual run, find screenshots and `report.json` in the printed directory
+under `var/trial/booking-review/`. Keep them private. Require a zero exit,
 the expected commit and tree, matching plan and script digests, clean
 checkout and cleanup flags, 22 passes, zero failures and zero skips.
 Preserve failed runs. Repeat on the exact new commit after a repair.
 Run the builder suite and [damaged receipt checks](../receipt-tests.cjs)
 separately. The reviewer exercises for hidden faults, skipped tests and
 stale evidence also need their own results.
+
+## Check the report before accepting a result
+
+For automation, the host picks a fresh directory before launch. The log is
+for people. The host reads only the agreed file. From a trusted copy of the
+review tools, replace the example values with the approved plan, checkout,
+commit and source tree. Use an existing private parent under `var/trial/`.
+
+```sh
+set -eu
+mkdir -p var/trial/booking-review
+run="$PWD/var/trial/booking-review/run-$(python3 -IB -c 'import secrets; print(secrets.token_hex(16))')"
+status=0
+BOOKING_REPORT_DIR="$run" node trial/booking-review/acceptance.cjs "$checkout" "$commit" "$plan" || status=$?
+python3 -IB trial/booking-review/report.py "$run/report.json" "$status" "$commit" "$tree" "$plan"
+```
+
+The writer refuses reused directories. The reader accepts only version 1
+with the expected run ID, code, plan, test files, timestamps and 22 named
+results. An earlier unversioned report needs a fresh run. A format error
+holds the work for the reviewer. It does not show the product is broken.
+This check validates the recorded evidence. Use an independent host with
+exclusive access to the report directory. A process that can rewrite both
+the evidence and the reader cannot be trusted to validate itself.
+
+Run the local contract tests with `python3 -IB trial/booking-review/test_report.py`
+and `node --test trial/booking-review/checkout.test.cjs`. They need no network
+access or running application.
 
 ## What the sample app must provide
 

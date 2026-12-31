@@ -51,6 +51,7 @@ class GateTest(unittest.TestCase):
             state="OPEN",
             baseRefName="develop",
             baseRefOid="b" * 40,
+            baseRef={"name": "develop", "target": {"oid": "b" * 40}},
             headRefOid=HEAD,
             isCrossRepository=False,
             headRepository={"nameWithOwner": REPO},
@@ -67,6 +68,7 @@ class GateTest(unittest.TestCase):
             timelineItems=nodes(),
         )
         self.files = [{"filename": "README.md"}]
+        self.merge_base = self.pr["baseRefOid"]
         self.rules = [
             dict(type="pull_request", parameters={"required_review_thread_resolution": True}),
             dict(
@@ -88,6 +90,7 @@ class GateTest(unittest.TestCase):
         self.writes = []
         self.snapshots = 0
         self.check_reads = 0
+        self.app_checks = []
         self.on_ci_refresh = lambda: None
         self.on_second = lambda: None
         self.default = {"name": "main", "target": {"oid": "c" * 40}}
@@ -133,6 +136,10 @@ class GateTest(unittest.TestCase):
             return deepcopy(self.comments)
         if "/files?" in path:
             return self.files
+        if "/compare/" in path:
+            pair = f"{self.pr['baseRefOid']}...{self.pr['headRefOid']}"
+            self.assertEqual(path, f"repos/{REPO}/compare/{pair}?per_page=1")
+            return {"merge_base_commit": {"sha": self.merge_base}} if self.merge_base else {}
         if "/rules/branches/" in path:
             return self.rules
         if "/workflows/claude-code-review.yml/runs?" in path:
@@ -153,7 +160,67 @@ class GateTest(unittest.TestCase):
             patch.object(gate, "api", self.api),
             patch.dict(os.environ, GITHUB_REF="refs/heads/main", GITHUB_SHA="c" * 40),
         ):
-            return gate.reconcile(REPO, 1, CHECKS, apply, self.provider)
+            return gate.reconcile(REPO, 1, CHECKS, apply, self.provider, app_checks=self.app_checks)
+
+    def test_audit_reports_wrong_source_even_for_a_successful_job(self):
+        self.app_checks = [{"name": "journey", "app_id": 12345}]
+        self.runs.append(dict(self.runs[0], name="journey"))
+        self.assertEqual(self.run_gate(False)["required_check_hold"], "checks not green")
+        self.runs[-1]["app"] = {"id": 12345}
+        self.assertIsNone(self.run_gate(False)["required_check_hold"])
+        self.assertFalse(self.writes)
+
+    def test_audit_holds_green_results_when_the_destination_has_moved(self):
+        self.app_checks = [{"name": "journey", "app_id": 12345}]
+        self.runs.append(dict(self.runs[0], name="journey", app={"id": 12345}))
+        self.assertIsNone(self.run_gate(False)["required_check_hold"])
+        self.pr["baseRefOid"] = "e" * 40
+        self.pr["baseRef"]["target"]["oid"] = self.pr["baseRefOid"]
+        for ancestor in (self.merge_base, None):
+            self.merge_base = ancestor
+            result = self.run_gate(False)
+            self.assertIn("journey", result["checks"])
+            self.assertEqual(result["required_check_hold"], "current destination not verified in head")
+        self.merge_base = self.pr["baseRefOid"]
+        self.assertIsNone(self.run_gate(False)["required_check_hold"])
+        self.pr["baseRefOid"] = None
+        self.assertEqual(self.run_gate(False)["required_check_hold"], "current destination not verified in head")
+        self.assertFalse(self.writes)
+
+    def test_live_destination_moves_while_pr_still_reports_the_old_base(self):
+        for ref in (None, {"name": "develop", "target": None},
+                    {"name": "develop", "target": {"oid": "f" * 40}}):
+            with self.subTest(ref=ref):
+                self.setUp()
+                self.pr["baseRef"] = ref
+                self.assertEqual(self.run_gate(False)["required_check_hold"], "current destination not verified in head")
+                self.assert_held()
+
+    def test_external_check_requires_the_pinned_app_and_matching_rule(self):
+        for fault in ("none", "wrong source", "wrong rule", "stale", "duplicate", "changed source", "rule lost"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.app_checks = [{"name": "journey", "app_id": 12345}]
+                run = dict(self.runs[0], name="journey", app={"id": 12345})
+                self.runs.append(run)
+                rule = dict(context="journey", integration_id=12345)
+                self.rules[-1]["parameters"]["required_status_checks"].append(rule)
+                if fault == "none":
+                    self.assertEqual(self.run_gate(), "merged")
+                    continue
+                if fault == "wrong source":
+                    run["app"] = {"id": gate.ACTIONS_APP}
+                if fault == "wrong rule":
+                    rule["integration_id"] = gate.ACTIONS_APP
+                if fault == "stale":
+                    run["head_sha"] = "2" * 40
+                if fault == "duplicate":
+                    self.runs.append(dict(run, app={"id": gate.ACTIONS_APP}))
+                if fault == "changed source":
+                    self.on_ci_refresh = lambda: run.update(app={"id": gate.ACTIONS_APP})
+                if fault == "rule lost":
+                    self.on_ci_refresh = self.rules.clear
+                self.assert_held()
 
     def assert_held(self):
         self.assertNotEqual(self.run_gate(), "merged")
@@ -175,6 +242,15 @@ class GateTest(unittest.TestCase):
         self.comment["body"] = summary(commit_sha="d" * 40)
         self.assertEqual(self.run_gate(False)["review"], "stale review")
         self.assertFalse(self.writes)
+
+    def test_clean_status_needs_proof_that_head_includes_develop(self):
+        self.pr["baseRefOid"] = "e" * 40
+        self.pr["baseRef"]["target"]["oid"] = self.pr["baseRefOid"]
+        for merge_base in (self.merge_base, None):
+            with self.subTest(merge_base=merge_base):
+                self.merge_base = merge_base
+                self.assertEqual(self.run_gate(), "current develop not verified in head")
+                self.assertFalse(any(call[0] == "PUT" for call in self.writes))
 
     def test_only_verified_unique_clean_summary_counts(self):
         for body in [
@@ -232,6 +308,7 @@ class GateTest(unittest.TestCase):
         for changes in [
             dict(headRefOid="d" * 40),
             dict(baseRefOid="e" * 40),
+            dict(baseRef={"name": "develop", "target": {"oid": "e" * 40}}),
             dict(baseRefName="main"),
             dict(baseRefName="release/v1"),
             dict(isDraft=True),
@@ -532,6 +609,16 @@ class ClaudeGateTest(GateTest):
 
 
 class ProviderTest(unittest.TestCase):
+    def test_invalid_app_checks_never_reach_github(self):
+        entry = {"name": "journey", "app_id": 12345}
+        for checks in [None, {}, [entry, entry], [dict(entry, name="ci")],
+                       [dict(entry, name=gate.CHECK)], [dict(entry, name=" ")],
+                       [dict(entry, app_id=0)], [dict(entry, app_id=True)],
+                       [dict(entry, app_id="12345")], [dict(entry, other=True)]]:
+            policy = dict(mode="review-gated", required_checks=["ci"], app_checks=checks)
+            with self.subTest(checks=checks), self.assertRaises(ValueError):
+                gate.validate_checks(policy)
+
     def main(self, provider):
         policy = json.dumps(dict(mode="review-gated", required_checks=["ci"]))
         prompt = f"Target branch: `develop`\nActive review provider: `{provider}`\n"

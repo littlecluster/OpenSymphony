@@ -4,6 +4,7 @@ query ProjectTaskGraphDependencies($slug: String!, $first: Int!) {
     first: $first
     includeArchived: false
   ) {
+    pageInfo { hasNextPage }
     nodes {
       id
       identifier
@@ -24,6 +25,7 @@ query ProjectTaskGraphDependencies($slug: String!, $first: Int!) {
         identifier
       }
       inverseRelations(first: 100) {
+        pageInfo { hasNextPage }
         nodes {
           type
           issue {

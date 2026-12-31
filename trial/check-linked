@@ -6,12 +6,81 @@ require 'open3'
 require 'tmpdir'
 require 'yaml'
 require 'digest'
+require_relative 'journey'
 
 def expect(env, success, text, *cmd)
   out, err, status = Open3.capture3(env, *cmd, unsetenv_others: true)
   raise "#{cmd.inspect} returned #{status.exitstatus}\n#{out}#{err}" unless
     status.success? == success && (out + err).include?(text)
 end
+
+def reviewed_plan(state, linked: false)
+  source = "# Review list\n\nDraft 1 · Booking example\n"
+  sections = [
+    ['JOB-1', 'Find a free slot', [], 'Two sample slots.', 'Only the open slot appears.', 'A busy slot appears.'],
+    ['JOB-2', 'Book a slot', linked ? ['JOB-1'] : [], 'A verified free slot.', 'Reload the saved booking.', 'A retry saves twice.'],
+    ['JOB-10', 'List bookings', [], 'Two saved bookings.', 'Read both names in time order.', 'The list is reversed.']
+  ].map do |id, lead, requires, inputs, proof, risk|
+    section = id.downcase
+    title = "#{id} · #{lead}"
+    work = { id: id, requires: requires, inputs: inputs, stage: 'Trial', risk: risk,
+             merge: "Isolate this failure. #{risk}", keep: 'One action and its result fit one run.' }
+    needs = requires.empty? ? 'Starting point' : "Requires #{requires.join(', ')}"
+    source << <<~MD
+
+      ## #{title}
+
+      <!-- section: #{section} -->
+
+      #{lead}
+      **Trial · #{needs}.** #{inputs}
+      **Why separate?** #{work[:merge]}
+      **Why together?** #{work[:keep]}
+      **Risk.** #{risk}
+      **Proof.** #{proof}
+    MD
+    { id: section, title: title, lead: lead, proof: proof, work: work }
+  end
+  points = [
+    'Promise · P1 · JOB-1 · Search slots → Only free slots appear.',
+    'Unit · P1 · free · Check an empty slot → It is available.',
+    'Integration · P1 · busy · Search after saving a booking → The reserved slot is hidden.',
+    'Promise · P2 · JOB-2 · Confirm a slot → One booking is saved.',
+    'Unit · P2 · validate · Omit the slot → The booking is rejected.',
+    'Integration · P2 · book · Confirm and reload → The booking persists.',
+    'Promise · P10 · JOB-10 · Open the list → Bookings appear in time order.',
+    'Unit · P10 · sort · Sort two bookings → The earlier booking comes first.',
+    'Integration · P10 · list · Load the saved bookings → Both names appear.',
+    'Combined journey · P1, P2, P10 · journey · Independent reviewer · Find and book a slot → It appears in the list.',
+    'Failure and recovery · P2, P10 · retry · Independent reviewer · Lose the reply and retry → One booking appears.'
+  ]
+  sections << { id: 'test-plan', title: 'Checks', points: points }
+  source << "\n## Checks\n\n<!-- section: test-plan -->\n\n"
+  points.each { |line| source << "- #{line}\n" }
+  File.write(File.join(state, 'review.html'), <<~HTML)
+    <span id="revision">1</span>
+    <script>
+    const sourceSHA256 = '#{Digest::SHA256.hexdigest(source)}'
+    const sections = #{JSON.generate(sections)}
+    const plan = 'plan.md'
+    </script>
+  HTML
+  observations = points.reject { |line| line.start_with?('Promise ') }.to_h do |line|
+    [line.split(' · ').fetch(2), line.split(' → ').last]
+  end
+  [source, observations]
+end
+
+# Two successors can use the same verified prerequisite. Only one edits
+# its file here. The other deletes a different file.
+base = { 'run_id' => 'start', 'changes' => { 'list' => 'original' } }
+edit = { 'run_id' => 'edit', 'predecessor_run' => 'start', 'changes' => { 'list' => 'revised' } }
+remove = { 'run_id' => 'remove', 'predecessor_run' => 'start', 'changes' => { 'old' => nil } }
+[base, edit, remove].permutation do |reports|
+  raise 'Assembly depended on report order' unless
+    Journey.assembled_files({ 'old' => 'delete' }, reports) == { 'list' => 'revised' }
+end
+puts 'Verified deletion and two successors in all six report orders.'
 
 Dir.mktmpdir('linked-') do |dir|
   root = File.realpath(dir)
@@ -23,16 +92,25 @@ Dir.mktmpdir('linked-') do |dir|
   worker = File.join(trial, 'codex')
   env = { 'HOME' => root, 'PATH' => '/usr/bin:/bin' }
   FileUtils.mkdir_p([File.join(control, '.git'), spaces, trial, File.join(root, 'target/debug')])
-  %w[mac smoke config.yaml WORKFLOW.md model-policy.yaml ready.graphql].each do |name|
+  %w[mac approval.rb journey.rb check-plan.mjs runtime.rb smoke config.yaml WORKFLOW.md model-policy.yaml ready.graphql].each do |name|
     FileUtils.cp(File.join(__dir__, name), trial)
   end
-  project = { id: 'example', name: 'OpenSymphony Mac Trial', slugId: 'example-trial' }
+  # A minimal launcher environment can default to ASCII. Compare the saved bytes exactly.
+  expect(env.merge('LC_ALL' => 'C'), true, 'unchanged', '/usr/bin/ruby', '-r', File.join(trial, 'approval.rb'), '-e', <<~'RUBY', state)
+    answer = { 'id' => 'Q-1', 'question' => 'Which room?', 'resolution' => { 'answer' => "Caf\u00e9", 'reason' => 'Confirmed' } }
+    args = [ARGV.fetch(0), 'DEMO-1', 'a' * 64, { 'decisions' => [answer] }]
+    path = TrialApproval.answer_file(*args)
+    abort unless TrialApproval.answer_file(*args) == path && JSON.parse(File.binread(path)).dig('Q-1', 'answer') == "Caf\u00e9"
+    puts 'unchanged'
+  RUBY
+  project = { id: 'example', name: 'Example Second Trial', slugId: 'example-trial' }
   binding_file = File.join(state, 'project.json')
   bind = lambda do |dependencies|
     File.write(binding_file, JSON.generate(project.merge(dependencies: dependencies)))
     Digest::SHA256.file(binding_file).hexdigest
   end
   bind.call({})
+  File.write(File.join(state, 'runtime.pin'), "reviewed-v1 sha256:#{'1' * 64} sha256:#{'2' * 64}\n", perm: 0600)
   File.write(File.join(root, '.env'), "LINEAR_API_KEY=fake-test-only\n")
   # The launcher's private PATH starts with its trial/ directory.
   File.write(File.join(trial, 'python3'), <<~'SH')
@@ -40,9 +118,11 @@ Dir.mktmpdir('linked-') do |dir|
     test "$LINEAR_API_KEY" = fake-test-only || exit 1
     cat fixture.json
   SH
-  File.write(worker, <<~'SH')
-    #!/bin/sh
-    test "$*" = "login status" && test -z "${LINEAR_API_KEY+x}"
+  # Keep the actual wrapper byte-for-byte stable during the approval test.
+  wrapper = File.read(File.join(__dir__, 'codex'))
+  File.write(worker, wrapper.sub("set -eu\n", <<~'SH'))
+    set -eu
+    if test "$*" = "login status"; then test -z "${LINEAR_API_KEY+x}"; exit; fi
   SH
   binary = File.join(root, 'target/debug/opensymphony')
   File.write(binary, <<~'SH')
@@ -54,6 +134,7 @@ Dir.mktmpdir('linked-') do |dir|
         # Capture only the non-secret settings a scheduler passes to hooks.
         printf '%s\n' "TRIAL_PROJECT_SHA256=$TRIAL_PROJECT_SHA256" "TRIAL_SEED=$TRIAL_SEED" \
           "TRIAL_LIVE=$TRIAL_LIVE" "TRIAL_ISSUE=${TRIAL_ISSUE-}" "TRIAL_ISSUES=${TRIAL_ISSUES-}" \
+          "TRIAL_EFFORT=$TRIAL_EFFORT" "OPENSYMPHONY_MODEL=$OPENSYMPHONY_MODEL" \
           "OPENSYMPHONY_CODEX_BIN=$OPENSYMPHONY_CODEX_BIN" > scheduler.env
         echo "approved=${TRIAL_ISSUE-}|${TRIAL_ISSUES-}."
         ;;
@@ -74,17 +155,105 @@ Dir.mktmpdir('linked-') do |dir|
   expect(env.merge('TRIAL_SMOKE_TEST' => '../outside.test.mjs'), false, 'TRIAL_SMOKE_TEST', File.join(trial, 'smoke'))
   queue = lambda do |ids, more = false, id = project[:id], links = {}|
     nodes = ids.map do |key|
-      { identifier: key, inverseRelations: { nodes: links.fetch(key, []), pageInfo: { hasNextPage: false } } }
+      { identifier: key, id: "uuid-#{key}", title: "Work on #{key}", description: "Original task {{ issue.title }}",
+        team: { id: 'team' }, priority: 2, estimate: 1,
+        labels: { nodes: [{ id: 'label-id', name: 'local' }], pageInfo: { hasNextPage: false } },
+        inverseRelations: { nodes: links.fetch(key, []), pageInfo: { hasNextPage: false } } }
     end
     issues = { nodes: nodes, pageInfo: { hasNextPage: more } }
     data = { data: { projects: { nodes: [project.merge(id: id, issues: issues)] } } }
     File.write(File.join(control, 'fixture.json'), JSON.generate(data))
   end
+  expect(env, true, '', 'git', 'init', '-q', '-b', 'develop', seed)
+  expect(env, true, '', 'git', '-C', seed, '-c', 'user.name=Trial', '-c', 'user.email=test@localhost',
+         'commit', '-q', '--allow-empty', '-m', 'Fixture')
+  plan = File.join(state, 'plan.md')
+  reviewed, observations = reviewed_plan(state)
+  File.write(plan, reviewed)
+  # Synthetic results only. The disposable checkout has no product to exercise.
+  verifier = File.join(state, 'verifier')
+  File.write(verifier, <<~RUBY, perm: 0700)
+    #!/usr/bin/ruby
+    require 'json'
+    observations = #{observations.inspect}
+    input = JSON.parse(STDIN.read)
+    raise if ENV['LINEAR_API_KEY'] || ENV['TRIAL_PROJECT_SHA256']
+    results = input.fetch('checks').map do |check|
+      raise if check.key?('expected')
+      id = check.fetch('id')
+      { id: id, observed: observations.fetch(id), status: 'pass', tests: 1, skipped: 0 }
+    end
+    mode = File.exist?('mode') ? File.read('mode') : ''
+    case mode
+    when 'missing' then results.pop
+    when 'journey-only' then results.select! { |row| %w[journey retry].include?(row[:id]) }
+    when 'duplicate' then results << results.last
+    when 'old' then input['run_id'] = 'old'
+    when 'wrong' then input['product_sha256'] = 'wrong'
+    when 'skip' then results.last[:skipped] = 1
+    when 'empty' then results.last[:tests] = 0
+    when 'fail' then results.last[:status] = 'fail'
+    when 'lie' then results.last[:observed] = 'Unexpected outcome'
+    when 'crash' then exit 1
+    when 'withdraw' then File.write('STOP', 'Stop this verification')
+    when 'mutate' then File.write(File.join(input.fetch('path'), 'changed'), 'changed during test')
+    when 'ambiguous'
+      puts '{"results":[],"results":[]}'
+      exit 0
+    end
+    puts JSON.generate(input.slice('run_id', 'product_sha256').merge('results' => results))
+  RUBY
+  checker_sha256 = Digest::SHA256.file(verifier).hexdigest
+  decision = File.join(state, 'decision.json')
+  ticket_by_issue = { 'DEMO-1' => 'JOB-1', 'DEMO-2' => 'JOB-2', 'DEMO-10' => 'JOB-10' }
+  ids = ticket_by_issue.keys
+  task = 'permissions_or_data_integrity'
+  File.write(decision, JSON.generate(status: 'approved', approved_by: 'Owner', approved_on: '2026-01-01',
+                                     task_by_issue: ids.to_h { |id| [id, task] },
+                                     walkthrough: 'review.html', ticket_by_issue: ticket_by_issue, checker_sha256: checker_sha256,
+                                     journey: 'Review list', revision: '1', source: 'plan.md', target: 'seed', questions: [],
+                                     source_sha256: Digest::SHA256.file(plan).hexdigest))
+  permit = File.join(state, 'launch.json')
+  approve = lambda do |*selection|
+    raw, error, status = Open3.capture3(env, File.join(trial, 'mac'), 'preview', task, *selection, unsetenv_others: true)
+    raise error unless status.success?
+    preview = JSON.parse(raw)
+    raise 'A preview cannot approve execution' unless preview['authorised'] == false
+    File.write(permit, JSON.generate(preview.merge('authorised' => true)))
+  end
   run = lambda do |ok, text, action, *ids|
+    approve.call(*ids) if ok
     expect(env, ok, text, File.join(trial, 'mac'), action, 'permissions_or_data_integrity', *ids)
   end
-  ids = %w[DEMO-1 DEMO-2 DEMO-10]
   queue.call(ids.reverse)
+  pin = File.join(state, 'approved-project.sha256')
+  preview = [File.join(trial, 'mac'), 'preview', task, *ids]
+  expect(env, false, 'Unapproved trial project', *preview)
+  identity = JSON.generate(project.values_at(:id, :name, :slugId))
+  File.write(pin, Digest::SHA256.hexdigest(identity) + "\n", perm: 0600)
+  2.times { expect(env, true, 'authorised', *preview) }
+  # Even a tracker that agrees with a swapped settings file cannot approve the switch.
+  original = project.dup
+  project[:id] = 'other'
+  bind.call({})
+  queue.call(ids.reverse)
+  expect(env, false, 'Unapproved trial project', *preview)
+  project.replace(original)
+  bind.call({})
+  queue.call(ids.reverse)
+  expect(env, true, 'authorised', *preview)
+  puts 'Approved second project passed twice and after recovery. Missing approval and matching tracker swap held.'
+  correct = File.read(decision)
+  other = File.join(state, 'other')
+  File.write(decision, JSON.generate(JSON.parse(correct).merge('target' => 'other')))
+  expect(env, true, '', 'git', 'init', '-q', '-b', 'develop', other)
+  expect(env, false, 'approved target', File.join(trial, 'mac'), 'preview', task, *ids)
+  expect(env, true, '', 'git', '-C', other, '-c', 'user.name=Trial', '-c', 'user.email=test@localhost',
+         'commit', '-q', '--allow-empty', '-m', 'Different starting point')
+  expect(env, false, 'approved target', File.join(trial, 'mac'), 'preview', task, *ids)
+  File.write(decision, correct)
+  puts 'An empty target and a different develop commit both stopped the preview.'
+  run.call(false, 'launch.json', 'run-linked', *ids)
   run.call(true, 'approved=|DEMO-1,DEMO-2,DEMO-10.', 'run-linked', *ids)
   run.call(false, 'Todo', 'run-linked', *ids.first(2))
   run.call(false, 'Todo', 'run-linked', *ids, 'DEMO-3')
@@ -100,6 +269,93 @@ Dir.mktmpdir('linked-') do |dir|
   run.call(true, 'approved=|DEMO-2,DEMO-10.', 'run-linked', *ids.last(2))
   queue.call(['DEMO-1'])
   run.call(true, 'approved=DEMO-1|.', 'run', 'DEMO-1')
+  fixture = File.join(control, 'fixture.json')
+  change = lambda do |key, value|
+    row = JSON.parse(File.read(fixture))
+    row.dig('data','projects','nodes',0,'issues','nodes',0)[key] = value
+    File.write(fixture, JSON.generate(row))
+  end
+  { 'title' => 'Changed task', 'description' => 'Use a new service', 'id' => 'replacement', 'team' => { 'id' => 'other' },
+    'labels' => { 'nodes' => [], 'pageInfo' => { 'hasNextPage' => false } }, 'estimate' => 7 }.each do |key, value|
+    change.call(key, value)
+    run.call(false, 'inputs changed', 'run', 'DEMO-1')
+    queue.call(['DEMO-1'])
+  end
+  change.call('labels', { 'nodes' => [], 'pageInfo' => { 'hasNextPage' => true } })
+  run.call(false, 'labels', 'run', 'DEMO-1')
+  queue.call(['DEMO-1'])
+  expect(env, false, 'inputs changed', File.join(trial, 'mac'), 'run', 'routine_implementation', 'DEMO-1')
+  reviewer = File.read(permit)
+  File.write(permit, JSON.generate(JSON.parse(reviewer)).sub('"authorised":true', '"authorised":false,"authorised":true'))
+  run.call(false, 'Duplicate JSON field', 'run', 'DEMO-1')
+  File.write(permit, JSON.generate(JSON.parse(reviewer).merge('authorised' => false)))
+  run.call(false, 'withdrawn', 'run', 'DEMO-1')
+  File.write(permit, reviewer)
+  File.write(plan, 'Changed scope')
+  run.call(false, 'plan missing or changed', 'run', 'DEMO-1')
+  File.write(plan, reviewed)
+  puts 'Rejected missing permission, changed text, team inputs, labels, cost, model, changed source and withdrawn launch.'
+  policy = File.join(trial, 'model-policy.yaml')
+  normal = File.read(policy)
+  { 'journey_cost_usd: 1' => 'Launch blocked', 'active_minutes: 3' => 'Launch blocked',
+    'allowed_models: [gpt-6.2-sol]' => 'outside allowed_models',
+    'max_tokens_per_issue: -1' => 'positive token threshold' }.each do |setting, message|
+    File.write(policy, normal.sub(setting.split(':')[0] + ': null', setting))
+    run.call(false, message, 'run', 'DEMO-1')
+  end
+  File.write(policy, normal.sub('max_tokens_per_issue: null', 'max_tokens_per_issue: 1000'))
+  run.call(false, 'inputs changed', 'run', 'DEMO-1')
+  run.call(true, 'approved=DEMO-1|.', 'run', 'DEMO-1')
+  generated = File.join(control, 'WORKFLOW.md')
+  raise 'Missing threshold' unless YAML.safe_load(File.read(generated)).dig('agent', 'max_tokens_per_issue') == 1000
+  File.write(policy, normal)
+  run.call(false, 'inputs changed', 'run', 'DEMO-1')
+  task = 'routine_implementation'
+  try_task = lambda do |kind|
+    File.write(decision, JSON.generate(JSON.parse(correct).merge('task_by_issue' => { 'DEMO-1' => kind })))
+  end
+  expect(env, false, 'approved task', File.join(trial, 'mac'), 'preview', task, 'DEMO-1')
+  try_task.call('independent_verification')
+  expect(env, false, 'separate verifier', File.join(trial, 'mac'), 'preview', 'independent_verification', 'DEMO-1')
+  # A screen can also save a shared slot. Reversing the list cannot lower its risk.
+  routine = 'routine_implementation'
+  save = 'permissions_or_data_integrity'
+  [[routine,save],[save,routine],['cross_path_change',routine,save]].each do |parts|
+    try_task.call(parts)
+    expect(env, false, 'approved task', File.join(trial, 'mac'), 'preview', routine, 'DEMO-1')
+    expect(env, true, save, File.join(trial, 'mac'), 'preview', save, 'DEMO-1')
+  end
+  [[], [save,save], [routine,'other'], [routine,'independent_verification'],
+   [save,'render_from_template'], [save,nil]].each do |parts|
+    try_task.call(parts)
+    expect(env, false, 'approved task', File.join(trial, 'mac'), 'preview', parts.first || save, 'DEMO-1')
+  end
+  try_task.call([routine,'cross_path_change'])
+  expect(env, false, 'approved task', File.join(trial, 'mac'), 'preview', routine, 'DEMO-1')
+  expect(env, true, 'cross_path_change', File.join(trial, 'mac'), 'preview', 'cross_path_change', 'DEMO-1')
+  try_task.call([save,routine])
+  File.write(policy, normal.sub('effort: high', 'effort: medium'))
+  expect(env, false, 'Strong', File.join(trial, 'mac'), 'preview', save, 'DEMO-1')
+  File.write(policy, normal.sub('permissions_or_data_integrity: strong', 'permissions_or_data_integrity: standard'))
+  expect(env, false, 'Strong', File.join(trial, 'mac'), 'preview', save, 'DEMO-1')
+  File.write(policy, normal.sub('strong:   {model:', 'missing:  {model:'))
+  expect(env, false, 'Missing model profile', File.join(trial, 'mac'), 'preview', save, 'DEMO-1')
+  File.write(policy, normal)
+  puts 'Mixed work required the higher risk in either order. Unknown roles, a downgrade and a missing profile held.'
+  try_task.call(task)
+  approve.call('DEMO-1')
+  expect(env, true, 'approved=DEMO-1|.', File.join(trial, 'mac'), 'run', task, 'DEMO-1')
+  raise 'Stale token threshold' if YAML.safe_load(File.read(generated)).fetch('agent').key?('max_tokens_per_issue')
+  profile = lambda do
+    File.readlines(File.join(control, 'scheduler.env')).map { |l| l.chomp.split('=', 2) }.to_h
+        .values_at('OPENSYMPHONY_MODEL', 'TRIAL_EFFORT')
+  end
+  raise 'Wrong routine model' unless profile.call == %w[gpt-6.2-sol medium]
+  task = 'permissions_or_data_integrity'
+  File.write(decision, correct)
+  run.call(true, 'approved=DEMO-1|.', 'run', 'DEMO-1')
+  raise 'Wrong access model' unless profile.call == %w[gpt-6.3-astra high]
+  puts 'Both profiles, rejected limits, a temporary token threshold and return to normal passed across separate scheduler invocations.'
   original = File.read(File.join(__dir__, 'WORKFLOW.md'))
   %w[max_concurrent_agents max_runs_per_issue max_turns].each do |field|
     File.write(File.join(trial, 'WORKFLOW.md'), original.sub("#{field}: 1", "#{field}: 2"))
@@ -110,11 +366,17 @@ Dir.mktmpdir('linked-') do |dir|
 
   # Test the launcher's exact Todo guard again in both modes with a declared
   # dependency. Canceled and unfinished blockers must not halt the scheduler.
+  linked_plan, = reviewed_plan(state, linked: true)
+  File.write(plan, linked_plan)
+  File.write(decision, JSON.generate(JSON.parse(correct).merge('source_sha256' => Digest::SHA256.hexdigest(linked_plan))))
+  queue.call(['DEMO-2'])
+  run.call(false, 'differs from the plan', 'preview', 'DEMO-2')
   predecessor = 'DEMO-1'
   successor = 'DEMO-2'
   rule = { requires: predecessor, verified_commit: nil }
   blocked_by = lambda do |name, type, issue = predecessor|
-    { successor => [{ type: 'blocks', issue: { identifier: issue, project: { id: project[:id] },
+    { successor => [{ type: 'blocks', issue: { id: "uuid-#{issue}", title: 'Slot check', description: nil,
+                                              identifier: issue, project: { id: project[:id] },
                                               state: { name: name, type: type } } }] }
   end
   queue.call([successor])
@@ -131,19 +393,9 @@ Dir.mktmpdir('linked-') do |dir|
     env.merge(settings).merge('LINEAR_API_KEY' => 'fake-test-only')
   end
   live = scheduler_env.call
-  queue.call(ids, false, project[:id], blocked_by.call('Todo', 'unstarted'))
-  run.call(true, 'approved=|DEMO-1,DEMO-2,DEMO-10.', 'run-linked', *ids)
-  queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed'))
-  run.call(true, 'approved=DEMO-2|.', 'run', successor)
-  one = scheduler_env.call
-
-  FileUtils.cp(File.join(__dir__, 'codex'), worker)
   workflow = YAML.safe_load(File.read(File.join(control, 'WORKFLOW.md')))
   raise 'Worker limits changed' unless workflow.fetch('agent').values_at('max_concurrent_agents', 'max_runs_per_issue', 'max_turns') == [1, 1, 1]
   raise 'Active states changed' unless workflow.dig('tracker', 'active_states') == ['Todo']
-  expect(env, true, '', 'git', 'init', '-q', '-b', 'develop', seed)
-  expect(env, true, '', 'git', '-C', seed, '-c', 'user.name=Trial', '-c', 'user.email=test@localhost',
-         'commit', '-q', '--allow-empty', '-m', 'Fixture')
   base = env.merge('OPENSYMPHONY_CODEX_BIN' => worker, 'TRIAL_SEED' => seed)
   linked = base.merge('TRIAL_ISSUES' => 'DEMO-2,DEMO-10')
   hooks = workflow.fetch('hooks')
@@ -155,7 +407,7 @@ Dir.mktmpdir('linked-') do |dir|
       expect(settings, allowed, '', '/bin/sh', '-c', hooks.fetch('before_run'))
       expect(settings, allowed, '', worker, 'check-workspace')
       # No runtime is installed here. A rejected path must stop before any runtime check.
-      expect(settings, false, allowed ? 'Missing Linux' : 'Refusing work', worker, 'app-server', '--stdio')
+      expect(settings, false, allowed ? 'disposable home' : 'Refusing work', worker, 'app-server', '--stdio')
     end
   end
   check.call(File.join(spaces, 'DEMO-2'), linked, true)
@@ -170,7 +422,18 @@ Dir.mktmpdir('linked-') do |dir|
   FileUtils.mkdir_p(outside)
   File.symlink(outside, File.join(spaces, 'DEMO-6'))
   check.call(File.join(spaces, 'DEMO-6'), base.merge('TRIAL_ISSUES' => 'DEMO-6,DEMO-7'), false)
-  check.call(File.join(spaces, 'NOT-A-TICKET'), base.merge('TRIAL_ISSUE' => 'NOT-A-TICKET', 'TRIAL_LIVE' => '1'), true)
+  probe = File.join(spaces, 'NOT-A-TICKET')
+  check.call(probe, base.merge('TRIAL_ISSUE' => 'NOT-A-TICKET'), true)
+  Dir.chdir(probe) do
+    unbound = base.merge('TRIAL_ISSUE' => 'NOT-A-TICKET', 'TRIAL_LIVE' => '1')
+    expect(unbound, false, 'Refusing work', worker, 'app-server', '--stdio')
+    temporary = File.join(state, 'tmp/homes-example/builder')
+    FileUtils.mkdir_p(File.dirname(temporary))
+    File.symlink(root, temporary)
+    redirected = base.merge('TRIAL_ISSUE' => 'NOT-A-TICKET', 'HOME' => temporary)
+    expect(redirected, false, 'disposable home', worker, 'app-server', '--stdio')
+  end
+  puts 'Unbound live probes, a downgraded task and verification using the builder login refused.'
   puts 'Checkout, reuse and worker guards passed. Unlisted, prefix-only, outside and symlink workspaces refused. One worker, one run, one turn.'
 
   # A dependency belongs to the project, even when only the successor is in Todo.
@@ -185,9 +448,130 @@ Dir.mktmpdir('linked-') do |dir|
   queue.call(ids.last(2), false, project[:id], blocked_by.call('Canceled', 'canceled'))
   start.call(dependent, linked.merge('TRIAL_LIVE' => '1'), 'Refusing work')
   start.call(dependent, live, 'not Done')
-  start.call(File.join(spaces, 'DEMO-10'), live)
+  independent = File.join(spaces, 'DEMO-10')
+  start.call(independent, live)
+  queue.call(['DEMO-10'])
+  change.call('description', 'Different task, same ID')
+  start.call(independent, live, 'Ticket scope changed')
+  queue.call(['DEMO-10'])
+  original_decision = File.read(decision)
+  save_questions = lambda do |*entries|
+    File.write(decision, JSON.generate(JSON.parse(original_decision).merge('questions' => entries)))
+  end
+  question = { id: 'Q-1', question: 'Which day?', issues: %w[DEMO-1 DEMO-2], asked_on: '2026-01-02' }
+  other_question = question.merge(id: 'Q-2', question: 'Which hour?', issues: ['DEMO-10'])
+  save_questions.call(question.merge(issues: ['DEMO-20']))
+  expect(env, false, 'unmapped ticket', File.join(trial, 'mac'), 'questions')
+  start.call(independent, live, 'unmapped ticket')
+  save_questions.call(question)
+  File.write(decision, File.read(decision).sub('"issues":', '"issues":[],"issues":'))
+  expect(env, false, 'Duplicate JSON field', File.join(trial, 'mac'), 'questions')
+  puts 'Conflicting launch and nested fields and an unknown question target held.'
+  save_questions.call(question)
+  start.call(independent, live)
+  save_questions.call(question, other_question)
+  # A fresh host process must recover the hold even if a tracker event woke the ticket.
+  expect(env, true, 'Q-2', File.join(trial, 'mac'), 'questions')
+  change.call('comments', ['Unrelated comment'])
+  change.call('checks', ['failed'])
+  start.call(independent, live, 'Q-2')
+  run.call(false, 'Q-2', 'run', 'DEMO-10')
+  save_questions.call(question, question)
+  expect(env, false, 'Duplicate', File.join(trial, 'mac'), 'questions')
+  resolved = question.merge(resolution: { answer: 'Use Tuesday', reason: 'One fixed day',
+                                          by: 'Owner', on: '2026-01-03' })
+  save_questions.call(resolved, other_question)
+  start.call(independent, live, 'Q-2')
+  expect(env, true, 'Q-2', File.join(trial, 'mac'), 'questions')
+  save_questions.call(resolved.merge(resolution: { answer: 'Use Tuesday' }))
+  expect(env, false, 'Incomplete', File.join(trial, 'mac'), 'questions')
+  save_questions.call(resolved)
+  queue.call(ids, false, project[:id], blocked_by.call('Todo', 'unstarted'))
+  run.call(true, 'approved=|DEMO-1,DEMO-2,DEMO-10.', 'run-linked', *ids)
+  answered = JSON.parse(File.read(permit)).fetch('tickets')
+  raise 'Answer lost or leaked' unless answered.select { |_, t| t.key?('decisions') }.keys.sort == question[:issues] &&
+    File.read(generated).scan('Use Tuesday').length == 2
+  answer_env = scheduler_env.call
+  save_questions.call(resolved.merge(issues: ids))
+  start.call(independent, answer_env, 'Ticket scope changed')
+  save_questions.call(resolved)
+  start.call(independent, answer_env)
+  answer_path = File.join(state, 'answers', "DEMO-10-#{answer_env.fetch('TRIAL_PROJECT_SHA256')}.json")
+  raise 'Unrelated ticket received an answer' if File.exist?(answer_path)
+  save_questions.call(resolved.merge(issues: ids))
+  run.call(true, 'approved=|DEMO-1,DEMO-2,DEMO-10.', 'run-linked', *ids)
+  resumed = scheduler_env.call
+  start.call(independent, resumed)
+  answer_path = File.join(state, 'answers', "DEMO-10-#{resumed.fetch('TRIAL_PROJECT_SHA256')}.json")
+  expected = { 'Q-1' => { 'question' => 'Which day?', 'answer' => 'Use Tuesday', 'reason' => 'One fixed day' } }
+  raise 'Missing or overbroad answer on resume' unless JSON.parse(File.read(answer_path)) == expected
+  File.chmod(0600, answer_path)
+  File.write(answer_path, '{}')
+  start.call(independent, resumed, 'decision file')
+  puts 'A resumed ticket received its answer without owner details. A changed answer file blocked restart.'
+  resume_record = JSON.parse(original_decision).merge('resume_once' => 'DEMO-10')
+  resume_record['task_by_issue']['DEMO-10'] = [routine, save]
+  File.write(decision, JSON.generate(resume_record.merge('questions' => [resolved.merge(issues: ids)])))
+  expect(env, false, 'one answered ticket', File.join(trial, 'mac'), 'preview', task, *ids)
+  queue.call(['DEMO-10'])
+  File.write(decision, JSON.generate(resume_record))
+  expect(env, false, 'one answered ticket', File.join(trial, 'mac'), 'preview', task, 'DEMO-10')
+  File.write(decision, JSON.generate(resume_record.merge('questions' => [resolved.merge(issues: ids)])))
+  persisted = File.join(spaces, '.opensymphony-orchestrator-state.json')
+  conversation = File.join(independent, '.opensymphony', 'conversation.json')
+  FileUtils.mkdir_p(File.dirname(conversation))
+  File.write(conversation, JSON.generate(issue_id: 'uuid-DEMO-10', identifier: 'DEMO-10',
+                                         conversation_id: 'session', last_prompt_kind: 'full'))
+  history = lambda do |count, key|
+    entry = { usage: { model_runs: count }, conversation_counters: { key => {} } }
+    File.write(persisted, JSON.generate(dispatch: { 'uuid-DEMO-10' => entry }))
+  end
+  history.call(0, 'session')
+  expect(env, false, 'one prior run', File.join(trial, 'mac'), 'preview', task, 'DEMO-10')
+  history.call(1, 'other')
+  expect(env, false, 'one prior run', File.join(trial, 'mac'), 'preview', task, 'DEMO-10')
+  history.call(1, 'session')
+  expect(env, false, 'approved task', File.join(trial, 'mac'), 'preview', routine, 'DEMO-10')
+  run.call(true, 'approved=DEMO-10|.', 'run', 'DEMO-10')
+  raise 'Mixed resume lost the risk choice' unless profile.call == %w[gpt-6.3-astra high]
+  raise 'Wrong restart limit' unless YAML.safe_load(File.read(generated)).dig('agent', 'max_runs_per_issue') == 2
+  single = scheduler_env.call
+  start.call(independent, single)
+  history.call(2, 'session')
+  start.call(independent, single, 'one prior run')
+  puts 'One approved continuation allowed. Wrong conversation, missing answer, group and third run refused.'
+  File.write(decision, original_decision)
+  queue.call(ids.last(2), false, project[:id], blocked_by.call('Canceled', 'canceled'))
+  run.call(true, 'approved=|DEMO-2,DEMO-10.', 'run-linked', *ids.last(2))
+  raise 'Restart limit leaked' unless YAML.safe_load(File.read(generated)).dig('agent', 'max_runs_per_issue') == 1
+  live = scheduler_env.call
+  queue.call(['DEMO-10'])
+  puts 'Open questions survived fresh processes and held only affected tickets. One recorded answer reached two prompts.'
+  File.write(decision, JSON.generate(JSON.parse(original_decision).merge('status' => 'withdrawn')))
+  start.call(independent, live, 'withdrawn')
+  File.write(decision, original_decision)
+  start.call(independent, live.merge('TRIAL_EFFORT' => 'low'), 'model or effort')
+  start.call(independent, live.merge('OPENSYMPHONY_MODEL' => 'other'), 'model or effort')
+  [File.join(trial, 'model-policy.yaml'), File.join(trial, 'WORKFLOW.md'), File.join(trial, 'config.yaml'),
+   File.join(trial, 'runtime.rb'), File.join(state, 'runtime.pin'),
+   File.join(control, 'WORKFLOW.md'), File.join(control, 'config.yaml')].each do |file|
+    saved = File.read(file)
+    File.write(file, saved + "\n# changed\n")
+    start.call(independent, live, 'changed')
+    File.write(file, saved)
+  end
+  File.write(File.join(independent, 'unexpected'), 'unverified')
+  start.call(independent, live, 'checkout')
+  File.unlink(File.join(independent, 'unexpected'))
+  start.call(independent, live)
+  puts 'Before run and at worker start, changes to ticket text, decision, model, rules, active files and independent code blocked.'
   queue.call(ids, false, project[:id], blocked_by.call('Todo', 'unstarted'))
   start.call(dependent, live, 'not Done')
+  run.call(true, 'approved=|DEMO-1,DEMO-2,DEMO-10.', 'run-linked', *ids)
+  queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed'))
+  run.call(true, 'approved=DEMO-2|.', 'run', successor)
+  one = scheduler_env.call
+  start.call(dependent, live, 'binding changed')
   queue.call([successor])
   start.call(dependent, one, 'blocking link')
   queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed', 'DEMO-3'))
@@ -195,14 +579,174 @@ Dir.mktmpdir('linked-') do |dir|
   queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed'))
   start.call(dependent, one, 'verified commit')
 
+  # Exercise the actual post-run command using the same closed environment as a workspace hook.
+  complete = lambda do |path, settings, error = nil|
+    Dir.chdir(path) do
+      expect(settings, error.nil?, error || 'passed 2 independent checks', '/bin/sh', '-c', hooks.fetch('after_run'))
+    end
+  end
+  stopped = lambda do |path, status = 'succeeded'|
+    id = File.basename(path)
+    FileUtils.mkdir_p(File.join(path, '.opensymphony'))
+    File.write(File.join(path, '.opensymphony/run.json'), JSON.generate(status: status, harness_stopped: true,
+               hooks: [{ kind: 'after_run', status: 'succeeded' }], issue_id: "uuid-#{id}", identifier: id, workspace_path: path, run_id: "turn-#{id}"))
+  end
+  queue.call([predecessor])
+  change.call('title', 'Slot check')
+  change.call('description', nil)
+  run.call(true, 'approved=DEMO-1|.', 'run', predecessor)
+  first = File.join(spaces, predecessor)
+  first_env = scheduler_env.call
+  Dir.chdir(first) { expect(first_env, true, '', '/bin/sh', '-c', hooks.fetch('after_create')) }
+  start.call(first, first_env)
+  File.write(File.join(first,'slot.txt'), "verified slot check\n")
+  stopped.call(first, 'failed')
+  complete.call(first, first_env, 'did not complete')
+  stopped.call(first)
+  where = File.join(first, '.opensymphony/worker-disposition.json')
+  File.write(where, JSON.generate(schema_version: 1, status: 'waiting', waiting_for: 'human', reason: 'Ask the owner'))
+  complete.call(first, first_env, 'Pending worker decision')
+  File.write(where, '{"schema_version":1,"status":"waiting","waiting_for":"human","waiting_for":"review","reason":"Ask first"}')
+  complete.call(first, first_env, 'Duplicate JSON field')
+  puts 'A second waiting_for field could not hide the human decision.'
+  File.write(where, JSON.generate(schema_version: 1, status: 'waiting', waiting_for: 'review', reason: 'Review my work'))
+  complete.call(first, first_env)
+  File.unlink(where)
+  queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed'))
   File.write(File.join(seed, 'slot.txt'), "verified slot check\n")
   expect(env, true, '', 'git', '-C', seed, 'add', 'slot.txt')
   expect(env, true, '', 'git', '-C', seed, '-c', 'user.name=Trial', '-c', 'user.email=test@localhost',
          'commit', '-q', '-m', 'Verified prerequisite')
   rule[:verified_commit] = Open3.capture3(env, 'git', '-C', seed, 'rev-parse', 'HEAD', unsetenv_others: true).first.strip
-  fingerprint = bind.call(successor => rule)
+  bind.call(successor => rule)
   start.call(dependent, one, 'binding changed')
-  one['TRIAL_PROJECT_SHA256'] = fingerprint
+  preview = [File.join(trial, 'mac'), 'preview', task, successor]
+  expect(env, false, 'Missing prerequisite proof', *preview)
+  report_path = File.join(state, "#{predecessor}.verified.json")
+  manifest = { base_commit: Open3.capture3(env, 'git', '-C', seed, 'rev-parse', 'HEAD^').first.strip,
+               checker_sha256: checker_sha256, run_id: 'run-01' }
+  checks = %w[free busy]
+  report = manifest.merge(format: 'trial.v1', project: project[:id],
+                          ticket: { id: "uuid-#{predecessor}", identifier: predecessor, title: 'Slot check', description: nil },
+                          plan: JSON.parse(original_decision).slice('journey', 'revision', 'source_sha256', 'target'),
+                          decisions: [], commit: rule[:verified_commit], checks: { free: 'pass', busy: 'pass' })
+  retain = lambda do |bytes, required = checks|
+    File.write(report_path, bytes)
+    rule[:proof] = manifest.merge(checks: required, report_sha256: Digest::SHA256.hexdigest(bytes))
+    bind.call(successor => rule)
+  end
+  # Matching the report and project rule is insufficient if both dropped a planned check.
+  retain.call(JSON.generate(report.merge(checks: { free: 'pass' })) + "\n", ['free'])
+  expect(env, false, 'planned checks', *preview)
+  [{ format: 'old' }, { project: 'another' }, { ticket: report[:ticket].merge(id: 'another') },
+   { plan: report[:plan].merge('revision' => '0') }, { decisions: ['old'] }, { run_id: 'old' },
+   { base_commit: '0' * 40 }, { checker_sha256: '0' * 64 }, { commit: '0' * 40 },
+   { checks: { free: 'pass' } }, { checks: { free: 'pass', busy: 'skipped' } }].each do |bad|
+    retain.call(JSON.generate(report.merge(bad)) + "\n")
+    expect(env, false, 'Invalid prerequisite evidence', *preview)
+  end
+  retained = JSON.generate(report) + "\n"
+  original_base = manifest[:base_commit]
+  manifest[:base_commit] = '0' * 40
+  retain.call(JSON.generate(report.merge(manifest)) + "\n")
+  expect(env, false, 'verified history', *preview)
+  manifest[:base_commit] = original_base
+  retain.call(retained.sub('"busy":', '"busy":"fail","busy":'))
+  expect(env, false, 'Invalid prerequisite evidence', *preview)
+  retain.call(retained)
+  # Reopening a saved result must be as strict as recording it. Test consistent file
+  # pointers so a refusal cannot come solely from a changed file digest.
+  pointer = Journey.latest(state, predecessor)
+  original_ref = File.binread(pointer)
+  ref = JSON.parse(original_ref)
+  saved = File.join(state, "verification-#{ref.fetch('run_id')}.json")
+  original_proof = File.binread(saved)
+  [{ 'status' => 'fail' }, { 'skipped' => 1 }, { 'tests' => 0 },
+   { 'tests' => true }, { 'observed' => 'Different outcome' }].each do |change|
+    copy = JSON.parse(original_proof)
+    copy.fetch('results').first.merge!(change)
+    bytes = JSON.generate(copy) + "\n"
+    File.write(saved, bytes)
+    File.write(pointer, JSON.generate(ref.merge('sha256' => Digest::SHA256.hexdigest(bytes))))
+    expect(env, false, 'Stale or failed ticket proof', *preview)
+  end
+  File.binwrite(saved, original_proof)
+  File.binwrite(pointer, original_ref)
+  puts 'Five inconsistent saved results held the dependent ticket despite a passing summary.'
+  settled = lambda do |n|
+    { launching: false, failed_runs: 0, unverified_runs: 0, wait_state_unconfirmed: false, last_run_finished_at: 500,
+      usage: { model_runs: n, total_tokens: 10 } }
+  end
+  parked = lambda do |n|
+    settled.call(n).merge(wait: { reason: 'budget_exhausted', detail: "#{n} of #{n} runs used", tracker_state: 'todo' })
+  end
+  # The scheduler records a successful hook, then rewrites the manifest for a retry.
+  park = lambda do |path, overrides = {}|
+    file = File.join(path, '.opensymphony/run.json')
+    stopped.call(path)
+    queued_record = JSON.parse(File.read(file)).merge('status' => 'preparation_failed', 'pending_retry' => true,
+      'retry_reason' => 'continuation', 'hooks' => [{ 'kind' => 'after_run', 'status' => 'succeeded' }])
+    File.write(file, JSON.generate(queued_record.merge(overrides)))
+  end
+  save_run = [File.join(trial, 'mac'), 'save-run', predecessor]
+  File.write(persisted, JSON.generate(dispatch: {}))
+  expect(env, false, 'Missing completed run', *preview)
+  expect(env, false, 'Missing completed run', *save_run)
+  park.call(first)
+  File.write(persisted, JSON.generate(dispatch: { "uuid-#{predecessor}" => parked.call(1) }))
+  File.open(File.join(state, 'scheduler.lock'), 'a') do |lock|
+    raise unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+    expect(env, false, 'Stop the scheduler', *save_run)
+  end
+  2.times do |index|
+    row = parked.call(1).merge(untimed_baseline_pending: index.zero?)
+    File.write(persisted, JSON.generate(dispatch: { "uuid-#{predecessor}" => row }))
+    expect(env, true, 'Saved the completed run', *save_run)
+  end
+  saved_first = File.join(state, 'retained', predecessor)
+  FileUtils.mkdir_p(File.dirname(saved_first))
+  File.rename(first, saved_first)
+  FileUtils.mkdir_p(first)
+  expect(env, false, 'Ambiguous retained work', *preview)
+  Dir.rmdir(first)
+  expect(env, true, 'DEMO-2', *preview)
+  # Terminal cleanup can remove a completed prerequisite from dispatch.
+  File.write(persisted, JSON.generate(dispatch: {}))
+  expect(env, true, 'DEMO-2', *preview)
+  proof_file = File.join(state, "settled-#{ref.fetch('run_id')}.json")
+  File.rename(proof_file, proof_file + '.away')
+  expect(env, false, 'Missing or unsafe settled-', *preview)
+  File.rename(proof_file + '.away', proof_file)
+  old_record = File.join(saved_first, '.opensymphony/run.json')
+  previous = File.read(old_record)
+  File.write(old_record, previous + ' ')
+  expect(env, false, 'Retained run changed', *preview)
+  File.write(old_record, previous)
+  puts 'The retained continuation passed before and after cleanup. Missing settlement, changed worker and two copies held.'
+  run.call(true, 'approved=DEMO-2|.', 'run', successor)
+  brief = File.read(generated)
+  raise 'Missing approved input or wrong ticket context' unless
+    brief.include?("Starting commit · #{rule[:verified_commit]}") &&
+    brief.include?('Plan reference · Review list · draft 1 · JOB-2') &&
+    brief.include?("Plan SHA-256 · #{Digest::SHA256.file(plan).hexdigest}") &&
+    brief.include?("Requires verified work from #{predecessor}.") &&
+    brief.include?('Confirm and reload') && !brief.include?('Read both names') &&
+    !brief.include?('Lose the reply and retry') && !brief.include?(checker_sha256)
+  puts 'The dependent brief identified its approved plan, ticket and exact starting commit without other tests.'
+  one = scheduler_env.call
+  File.unlink(report_path)
+  start.call(dependent, one, 'Missing or unsafe')
+  File.write(report_path, retained + ' ')
+  start.call(dependent, one, 'evidence changed')
+  File.write(report_path, retained)
+  renamed = blocked_by.call('Done', 'completed')
+  renamed[successor][0][:issue][:id] = 'replacement'
+  queue.call([successor], false, project[:id], renamed)
+  start.call(dependent, one, 'Invalid prerequisite evidence')
+  queue.call([successor], false, project[:id], blocked_by.call('Canceled', 'canceled'))
+  start.call(dependent, one, 'not Done')
+  queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed'))
+  puts 'Done and a commit alone, mismatched reports, changed IDs, removed evidence and cancellation after approval all held.'
   start.call(dependent, one, 'checkout')
   File.rename(dependent, File.join(root, 'stale'))
   FileUtils.mkdir_p(dependent)
@@ -233,4 +777,231 @@ Dir.mktmpdir('linked-') do |dir|
   queue.call([successor])
   start.call(dependent, one, 'blocking link')
   puts 'Fresh and reused checkouts passed at the verified commit. Missing or wrong links, cancellation, incomplete work, missing evidence, changed settings, staged or hidden seed entries and dirty code blocked.'
+  # The combined commit must have all the ticket evidence and a fresh independent replay.
+  candidate = File.join(state, 'candidate')
+  expect(env, true, '', 'git', 'clone', '-q', '--no-local', seed, candidate)
+  finish = [File.join(trial, 'mac'), 'finish', rule.fetch(:verified_commit)]
+  expect(env, false, 'No current ticket proof', *finish)
+  queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed'))
+  # A separate continuation must keep the original ticket's proof usable.
+  File.write(policy, normal.sub('max_tokens_per_issue: null', 'max_tokens_per_issue: 1000'))
+  verified_first = { "uuid-#{predecessor}" => settled.call(1) }
+  answer = resolved.merge(issues: [successor])
+  save_questions.call(answer)
+  approved_answer = File.read(decision)
+  File.write(decision, JSON.generate(JSON.parse(approved_answer).merge('resume_once' => successor)))
+  File.write(File.join(dependent, '.opensymphony', 'conversation.json'),
+             JSON.generate(issue_id: "uuid-#{successor}", identifier: successor,
+                           conversation_id: 'paused', last_prompt_kind: 'full'))
+  entry = { usage: { model_runs: 1 }, conversation_counters: { 'paused' => {} } }
+  File.write(persisted, JSON.generate(dispatch: verified_first.merge("uuid-#{successor}" => entry)))
+  run.call(true, 'approved=DEMO-2|.', 'run', successor)
+  one = scheduler_env.call
+  start.call(dependent, one)
+  stopped.call(dependent)
+  File.write(File.join(dependent, 'slot.txt'), "verified booking\n")
+  complete.call(dependent, one)
+  park.call(dependent)
+  File.write(persisted, JSON.generate(dispatch: verified_first.merge("uuid-#{successor}" => parked.call(2))))
+  expect(env, true, 'Saved the completed run', *save_run[0..1], successor)
+  File.write(decision, approved_answer)
+  expect(env, false, 'Launch or test inputs changed', *finish)
+  queue.call(['DEMO-10'])
+  run.call(true, 'approved=DEMO-10|.', 'run', 'DEMO-10')
+  last = scheduler_env.call
+  File.rename(independent, File.join(root,'previous-list'))
+  FileUtils.mkdir_p(independent)
+  Dir.chdir(independent) { expect(last, true, '', '/bin/sh', '-c', hooks.fetch('after_create')) }
+  start.call(independent, last)
+  stopped.call(independent)
+  File.write(File.join(independent, 'list.txt'), "verified list\n")
+  complete.call(independent, last)
+  ready = verified_first.merge("uuid-#{successor}" => settled.call(2), 'uuid-DEMO-10' => settled.call(1))
+  File.write(persisted, JSON.generate(dispatch: ready))
+  expect(env, false, 'Combined product differs', *finish)
+  commit_candidate = lambda do
+    expect(env, true, '', 'git', '-C', candidate, 'add', '-A')
+    expect(env, true, '', 'git', '-C', candidate, '-c', 'user.name=Trial', '-c', 'user.email=test@localhost',
+           'commit', '-qm', 'Assemble disposable product')
+    finish[2] = Open3.capture3(env, 'git', '-C', candidate, 'rev-parse', 'HEAD', unsetenv_others: true).first.strip
+  end
+  FileUtils.cp(File.join(dependent, 'slot.txt'), candidate)
+  FileUtils.cp(File.join(independent, 'list.txt'), candidate)
+  commit_candidate.call
+  expect(env, true, 'passed 8 independent checks', *finish)
+  saved_last = File.join(state, 'retained', successor)
+  File.rename(dependent, saved_last)
+  expect(env, true, 'passed 8 independent checks', *finish)
+  File.write(persisted, JSON.generate(dispatch: { 'uuid-DEMO-10' => settled.call(1) }))
+  expect(env, true, 'passed 8 independent checks', *finish)
+  File.write(persisted, JSON.generate(dispatch: ready.merge("uuid-#{successor}" => settled.call(2).merge(failed_runs: 1))))
+  expect(env, false, 'Unresolved scheduler wait', *finish)
+  File.rename(saved_last, dependent)
+  File.write(persisted, JSON.generate(dispatch: { 'uuid-DEMO-10' => settled.call(1) }))
+  expect(env, false, 'Missing completed run', *finish)
+  File.write(persisted, JSON.generate(dispatch: ready))
+  puts 'A stored last ticket passed with current and saved records. Current failure and a missing live entry held.'
+  save_questions.call(answer.merge(question: 'A different decision?'))
+  expect(env, false, 'Stale or failed ticket proof', *finish)
+  File.write(decision, approved_answer)
+  puts 'A dependent continuation kept prerequisite proof and survived grant removal. A changed answer held.'
+  # The scheduler can park a successful Todo on the next poll.
+  waits = lambda do |row|
+    File.write(persisted, JSON.generate(dispatch: verified_first.merge("uuid-#{successor}" => parked.call(2), 'uuid-DEMO-10' => row)))
+  end
+  park.call(dependent)
+  park.call(independent)
+  good = parked.call(1)
+  waits.call(good)
+  expect(env, true, 'passed 8 independent checks', *finish)
+  %w[review checks].each do |reason|
+    waits.call(good.merge(wait: { reason: reason }, usage: { model_runs: 1, total_tokens: 999 }))
+    expect(env, true, 'passed 8 independent checks', *finish)
+  end
+  [parked.call(2), good.merge(launching: true), good.merge(failed_runs: 1),
+   good.merge(last_run_finished_at: nil), good.merge(wait: nil, unsettled_run: { outcome: 'cancelled' }),
+   good.merge(wait: nil, unsettled_baseline: [100, 'todo']), good.merge(wait: nil, wait_state_unconfirmed: true),
+   good.merge(wait: { reason: 'review' }, usage: { model_runs: 1, total_tokens: 1000 }),
+   good.merge(wait: { reason: 'checks' }, failed_runs: 1), good.merge(usage: { model_runs: 1, total_tokens: 1000 }),
+   good.merge(wait: good[:wait].merge(detail: '10 of 10 tokens used')),
+   good.merge(wait: good[:wait].merge(reason: 'human')),
+   good.merge(wait: good[:wait].merge(reason: 'repeated_failures'))].each do |bad|
+    waits.call(bad)
+    expect(env, false, 'Unresolved scheduler wait', *finish)
+  end
+  waits.call(good)
+  [{ 'retry_reason' => 'failure' }, { 'retry_error' => 'lost' }, { 'hooks' => [] },
+   { 'hooks' => [{ 'kind' => 'after_run', 'status' => 'failed' }] }].each do |bad|
+    park.call(independent, bad)
+    expect(env, false, 'did not complete', *finish)
+  end
+  stopped.call(dependent)
+  stopped.call(independent, 'failed')
+  expect(env, false, 'did not complete', *finish)
+  stopped.call(independent)
+  File.write(persisted, JSON.generate(dispatch: ready.reject { |k, _| k == 'uuid-DEMO-10' }))
+  expect(env, false, 'Missing completed run', *finish)
+  File.write(persisted, JSON.generate(dispatch: ready))
+  stopped.call(independent, 'cancelled')
+  expect(env, false, 'did not complete', *finish)
+  stopped.call(independent)
+  puts 'Unrecorded, unsettled and cancelled runs held even without a wait. Review could not bypass the token cap.'
+  puts 'One and two completed runs passed. Wrong count, pending, failed, human and token holds stayed blocked.'
+  # A clean commit can still contain files which no ticket verified.
+  extra = File.join(candidate, 'unrelated.txt')
+  File.write(extra, "Outside the verified work\n")
+  commit_candidate.call
+  expect(env, false, 'Combined product differs', *finish)
+  File.unlink(extra)
+  File.write(File.join(candidate, 'list.txt'), "edited after verification\n")
+  commit_candidate.call
+  expect(env, false, 'Combined product differs', *finish)
+  FileUtils.cp(File.join(independent, 'list.txt'), candidate)
+  File.chmod(0755, File.join(candidate, 'list.txt'))
+  commit_candidate.call
+  expect(env, false, 'Combined product differs', *finish)
+  File.chmod(0644, File.join(candidate, 'list.txt'))
+  File.write(File.join(candidate, '.opensymphony.after_create.json'), '{}')
+  commit_candidate.call
+  expect(env, false, 'Worker metadata', *finish)
+  File.unlink(File.join(candidate, '.opensymphony.after_create.json'))
+  commit_candidate.call
+  expect(env, true, 'passed 8 independent checks', *finish)
+  File.write(File.join(independent, 'slot.txt'), "unrelated replacement\n")
+  complete.call(independent, last)
+  expect(env, false, 'Conflicting verified changes to slot.txt', *finish)
+  FileUtils.cp(File.join(seed, 'slot.txt'), independent)
+  complete.call(independent, last)
+  expect(env, true, 'passed 8 independent checks', *finish)
+  puts 'Exact ordered and independent changes passed. Missing files, extras, edits, executable bits, worker metadata and conflicting work held.'
+  expect(env, false, 'Wrong or dirty', *finish[0..1], '0' * 40)
+  File.write(File.join(candidate, 'changed'), 'changed')
+  expect(env, false, 'Wrong or dirty', *finish)
+  File.unlink(File.join(candidate, 'changed'))
+  mode = File.join(state, 'mode')
+  { 'missing' => 'Missing, duplicate', 'journey-only' => 'Missing, duplicate',
+    'duplicate' => 'Missing, duplicate', 'old' => 'Wrong test run',
+    'wrong' => 'Wrong test run', 'skip' => 'Failed checks', 'empty' => 'Failed checks', 'fail' => 'Failed checks',
+    'lie' => 'Failed checks', 'crash' => 'Verifier failed', 'ambiguous' => 'Duplicate JSON field' }.each do |bad, expected|
+    File.write(mode, bad)
+    expect(env, false, expected, *finish)
+  end
+  File.write(mode, 'mutate')
+  expect(env, false, 'Wrong or dirty', *finish)
+  File.unlink(File.join(candidate, 'changed'))
+  File.write(mode, 'withdraw')
+  complete.call(independent, last, 'Inputs changed')
+  expect(env, false, 'Trial stopped', *finish)
+  File.unlink(File.join(state, 'STOP'))
+  File.unlink(mode)
+  expect(env, false, 'No current ticket proof', *finish)
+  complete.call(independent, last)
+  puts 'Changed code, duplicate fields and withdrawal during verification held. Earlier success stayed invalid.'
+  # In this disposable process, withdraw immediately after saving the
+  # verifier output, before the host can mark it current.
+  revoke = File.join(root, 'withdraw.rb')
+  File.write(revoke, <<~'RUBY')
+    require 'json'
+    module WithdrawAfterSave
+      def open(path, *args, &block)
+        result = super
+        if args.first == 'wx' && File.basename(path).match?(/\Averification-[0-9a-f]{32}\.json(?:\.pending)?\z/)
+          file = File.join(File.dirname(path), 'launch.json')
+          File.write(file, JSON.generate(JSON.parse(File.read(file)).merge('authorised' => false)))
+        end
+        result
+      end
+    end
+    File.singleton_class.prepend(WithdrawAfterSave)
+  RUBY
+  granted = File.read(permit)
+  Dir.chdir(independent) do
+    expect(last, false, 'withdrawn', '/usr/bin/ruby', '-r', revoke, File.join(trial, 'mac'), 'verify-result')
+  end
+  raise 'Withdrawal was not exercised' if JSON.parse(File.read(permit))['authorised']
+  File.write(permit, granted)
+  expect(env, false, 'No current ticket proof', *finish)
+  complete.call(independent, last)
+  puts 'Withdrawal while saving evidence left no current proof after permission was restored.'
+  late = File.join(root, 'late.rb')
+  File.write(late, <<~'RUBY')
+    require_relative 'trial/approval'
+    module LateStop
+      def binding_for(state, issue, commit)
+        checked = super
+        @scans = (@scans || 0) + 1
+        if @scans == 2
+          if ENV['TEST_STOP']
+            File.write(File.join(state, 'STOP'), 'late withdrawal')
+          else
+            file = File.join(state, 'launch.json')
+            File.write(file, JSON.generate(JSON.parse(File.read(file)).merge('authorised' => false)))
+          end
+        end
+        checked
+      end
+    end
+    Journey.singleton_class.prepend(LateStop)
+  RUBY
+  prior = Dir.glob(File.join(state, 'verification-*.json')).sort
+  expect(env.merge('TEST_STOP' => '1'), false, 'Launch changed', '/usr/bin/ruby', '-r', late, *finish)
+  File.unlink(File.join(state, 'STOP'))
+  expect(env, false, 'withdrawn', '/usr/bin/ruby', '-r', late, *finish)
+  raise 'Promoted a withdrawn result' unless prior == Dir.glob(File.join(state, 'verification-*.json')).sort
+  File.write(permit, granted)
+  puts 'STOP and withdrawal during the last scan both prevented a completed report.'
+  File.write(mode, 'fail')
+  complete.call(independent, last, 'Failed checks')
+  File.unlink(mode)
+  expect(env, false, 'No current ticket proof', *finish)
+  complete.call(independent, last)
+  expect(env, true, 'passed 8 independent checks', *finish)
+  save_questions.call(other_question)
+  expect(env, false, 'Unanswered question', *finish)
+  save_questions.call(resolved.merge(issues: ['DEMO-10']))
+  expect(env, false, 'Stale or failed ticket proof', *finish)
+  File.write(decision, original_decision)
+  File.write(verifier, File.read(verifier) + "\n# different\n")
+  expect(env, false, 'changed independent verifier', *finish)
+  puts 'The real hook and final command enforced ticket proof, both combined paths, version, counts, answers and observations.'
 end

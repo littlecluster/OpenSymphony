@@ -39,6 +39,7 @@ query($owner:String!, $repo:String!, $number:Int!) {
     defaultBranchRef { name target { oid } }
     pullRequest(number:$number) {
       state isDraft isCrossRepository baseRefName baseRefOid headRefOid changedFiles
+      baseRef { name target { oid } }
       headRepository { nameWithOwner }
       mergeStateStatus reviewDecision autoMergeRequest { enabledAt }
       labels(first:100) { pageInfo { hasNextPage } nodes { name } }
@@ -217,8 +218,30 @@ def review(provider, base, number, pr, comments):
     return codex_review(pr, comments)
 
 
-def protected(rules, required):
+def validate_checks(policy, *, audit=False):
+    required = policy["required_checks"]
+    extra = policy.get("app_checks", [])
+    if not isinstance(required, list) or (not required and not audit) or not isinstance(extra, list):
+        raise ValueError("expected required checks and optional app checks")
+    names = list(required)
+    for spec in extra:
+        if (not isinstance(spec, dict) or set(spec) != {"name", "app_id"}
+                or type(spec["app_id"]) is not int or spec["app_id"] <= 0):
+            raise ValueError("each app check needs a name and a positive GitHub App ID")
+        names.append(spec["name"])
+    if (any(not isinstance(n, str) or not n or not n.isprintable() or n != n.strip() or n == CHECK for n in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("invalid or duplicate check name")
+    return extra
+
+
+def sources(required, app_checks):
+    return {**dict.fromkeys(required, ACTIONS_APP), **{c["name"]: c["app_id"] for c in app_checks}}
+
+
+def protected(rules, required, app_checks=()):
     """Require active, app-bound ruleset checks and resolved conversations."""
+    expected = sources([*required, CHECK], app_checks)
     checks = set()
     conversations = False
     for rule in rules:
@@ -229,24 +252,25 @@ def protected(rules, required):
             rule["type"] == "required_status_checks"
             and params["strict_required_status_checks_policy"] is True
         ):
-            checks.update(
-                c["context"]
-                for c in params["required_status_checks"]
-                if c.get("integration_id") == ACTIONS_APP
-            )
-    return conversations and (set(required) | {CHECK}) <= checks
+            for check in params["required_status_checks"]:
+                name = check["context"]
+                if name in expected:
+                    if check.get("integration_id") != expected[name]:
+                        return False
+                    checks.add(name)
+    return conversations and set(expected) == checks
 
 
-def status(pr, number, runs, required):
+def status(pr, number, runs, required, app_checks=()):
     head = pr["headRefOid"]
-    for name in required:
+    for name, app_id in sources(required, app_checks).items():
         matches = [r for r in runs if r["name"] == name]
         if len(matches) != 1:
             return "missing or ambiguous check"
         run = matches[0]
         if (
             run["head_sha"] != head
-            or run["app"]["id"] != ACTIONS_APP
+            or run["app"]["id"] != app_id
             or run["status"] != "completed"
             or run["conclusion"] != "success"
             or (name == CHECK and run["external_id"] != f"opensymphony:{number}")
@@ -321,7 +345,23 @@ def publish(base, number, head, runs, reason, provider):
         api(f"{base}/check-runs", "POST", dict(payload, name=CHECK, head_sha=head, external_id=key))
 
 
-def reconcile(repo, number, required, apply, provider="codex"):
+def current_destination(pr):
+    # GitHub can retain an earlier baseRefOid on a PR after the branch has moved.
+    ref = pr["baseRef"] or {}
+    if ref.get("name") != pr["baseRefName"]:
+        return None
+    return (ref.get("target") or {}).get("oid")
+
+
+def includes_destination(base, pr):
+    target, head = pr["baseRefOid"], pr["headRefOid"]
+    if not target or not head or current_destination(pr) != target or pr["mergeStateStatus"] == "BEHIND":
+        return False
+    comparison = api(f"{base}/compare/{target}...{head}?per_page=1")
+    return (comparison.get("merge_base_commit") or {}).get("sha") == target
+
+
+def reconcile(repo, number, required, apply, provider="codex", *, app_checks=()):
     owner, name = repo.split("/")
     base = f"repos/{repo}"
 
@@ -352,10 +392,17 @@ def reconcile(repo, number, required, apply, provider="codex"):
     reason, when = review(provider, base, number, pr, comments)
     runs = api(checks_url)
     if not apply:
+        incomplete = runs["total_count"] != len(runs["check_runs"])
+        verdict = "incomplete checks" if incomplete else status(pr, number, runs["check_runs"], required, app_checks)
+        if not verdict and pr["state"] == "OPEN" and not includes_destination(base, pr):
+            verdict = "current destination not verified in head"
         return {
             "head": head,
+            "recorded_base": pr["baseRefOid"],
+            "current_base": current_destination(pr),
             "state": pr["state"],
             "review": reason or "clean",
+            "required_check_hold": verdict,
             "checks": [r["name"] for r in runs["check_runs"] if r["conclusion"] == "success"],
         }
     if runs["total_count"] != len(runs["check_runs"]):
@@ -363,26 +410,31 @@ def reconcile(repo, number, required, apply, provider="codex"):
     publish(base, number, head, runs["check_runs"], reason, provider)
     if reason:
         return reason
-    blocked = status(pr, number, runs["check_runs"], required)
+    blocked = status(pr, number, runs["check_runs"], required, app_checks)
     if blocked:
         return blocked
-    if not protected(api(f"{base}/rules/branches/develop?per_page=100", pages=True), required):
+    rules_url = f"{base}/rules/branches/develop?per_page=100"
+    if not protected(api(rules_url, pages=True), required, app_checks):
         return "required protection missing"
     files = api(f"{base}/pulls/{number}/files?per_page=100", pages=True)
     blocked = eligibility(pr, comments, files, when)
     if blocked:
         return blocked
 
+    if not includes_destination(base, pr):
+        return "current develop not verified in head"
+
     # Require a second consistent read, including our own check on this head.
     runs = api(checks_url)
     if runs["total_count"] != len(runs["check_runs"]):
         return "incomplete checks"
-    blocked = status(pr, number, runs["check_runs"], [*required, CHECK])
+    blocked = status(pr, number, runs["check_runs"], [*required, CHECK], app_checks)
     if blocked:
         return blocked
     comments = api(comments_url, pages=True)
     current = snapshot()
-    if not current or current["headRefOid"] != head or current["baseRefOid"] != pr["baseRefOid"]:
+    if (not current or current["headRefOid"] != head or current["baseRefOid"] != pr["baseRefOid"]
+            or current_destination(current) != pr["baseRefOid"]):
         return "changed revision"
     reason, when = review(provider, base, number, current, comments)
     if reason:
@@ -392,6 +444,8 @@ def reconcile(repo, number, required, apply, provider="codex"):
     if blocked:
         return blocked
 
+    if not protected(api(rules_url, pages=True), required, app_checks):
+        return "required protection changed"
     # No persistent enrollment. GitHub rejects any later push and enforces its rules atomically.
     merged = api(f"{base}/pulls/{number}/merge", "PUT", {"sha": head, "merge_method": "squash"})
     if merged["merged"] is not True:
@@ -415,16 +469,13 @@ def main():
         Path(".github/opensymphony-auto-merge.json").read_text(), object_pairs_hook=unique_fields
     )
     required = policy["required_checks"]
+    if args.apply and policy["mode"] == "manual":
+        return 0
+    app_checks = validate_checks(policy, audit=not args.apply)
     if args.apply:
-        if policy["mode"] == "manual":
-            return 0
         if (
             policy["mode"] != "review-gated"
-            or set(policy) != {"mode", "required_checks"}
-            or not isinstance(required, list)
-            or not required
-            or len(set(required)) != len(required)
-            or any(not isinstance(c, str) or not c or c != c.strip() or c == CHECK for c in required)
+            or set(policy) - {"mode", "required_checks", "app_checks"}
             or os.environ.get("GITHUB_ACTIONS") != "true"
             or args.pr is not None
         ):
@@ -446,7 +497,8 @@ def main():
     failed = False
     for number in numbers:
         try:
-            print(number, json.dumps(reconcile(repo, number, required, args.apply, provider)))
+            result = reconcile(repo, number, required, args.apply, provider, app_checks=app_checks)
+            print(number, json.dumps(result))
         except (subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
             print(number, "could not verify gate evidence", file=sys.stderr)
             failed = True

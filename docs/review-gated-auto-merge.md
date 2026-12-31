@@ -37,6 +37,47 @@ gate assets. To upgrade a customized script or workflow, preserve it separately,
 inspect the bundled version and reconcile the changes before committing.
 The installer leaves GitHub permissions, rules and variables unchanged.
 
+## Add a check from a separate GitHub App
+
+An independent verifier can run the app outside the worker and report a result
+on the exact commit. The job name alone cannot tell you who ran it. Pin its
+GitHub App ID in the protected branch rule and the trusted default branch
+policy. Use the app ID from the check run, not the installation ID. Keep the
+private key outside the product, its workers and the checked-out code.
+
+Here is an example of `.github/opensymphony-auto-merge.json` with automatic
+merging still off. Replace the sample job and app ID with the reviewed ones.
+
+```json
+{
+  "mode": "manual",
+  "required_checks": ["build"],
+  "app_checks": [{"name": "journey-acceptance", "app_id": 12345}]
+}
+```
+
+Keep GitHub Actions job names in `required_checks`. The optional `app_checks`
+list adds required results from named apps. Each name must be unique across
+both lists. The review check `code-review-clean` stays with GitHub Actions.
+The installer preserves the app list when replacing Actions job names or
+turning automation off. Adding or changing an app requires separate review.
+
+First use a disposable target with the review hold in place. Require the exact
+source for each check in a strict branch ruleset. Confirm a known good version
+passes, a damaged copy fails and a fresh commit cannot inherit an old result.
+In read-only mode `checks` lists successful jobs from any source.
+`required_check_hold` reports a missing, ambiguous or unsuccessful required
+check, including an unexpected app. For an open PR, it also reports a hold
+when the tested commit does not include the current destination commit or
+GitHub cannot identify their common ancestor. Compare `recorded_base` on
+the PR with `current_base` on the live branch. The gate checks both before
+merging and again on the final read. A green check can still appear
+after the destination moves. Update the branch and retest that combination.
+Closed PRs show historical checks. An empty hold alone cannot approve a merge.
+The helper rechecks protection and the check sources before a merge request.
+The verifier must rerun tests when the expected behaviour changes. This
+helper does not validate the verifier's test plan or operate the verifier.
+
 ## Switch the review provider
 
 The gate reads the active provider from `WORKFLOW.md` on the default branch, so
@@ -247,6 +288,11 @@ It never checks out a proposed branch or runs its code or artifacts.
   It never requests a scan. If the final fix needs local review, hand it off
   for manual landing. Incomplete API evidence, including more than 100
   comments, labels, reviews, threads or check runs, blocks automation.
+- The workflow [compares the two commits](https://docs.github.com/en/rest/commits/commits#compare-two-commits)
+  before requesting a merge. The proposed branch must include the current
+  `develop` commit, even if GitHub reports a clean merge. If the common ancestor
+  is older or missing, the gate holds the change. Update the branch and
+  repeat checks and review for the new commit.
 - The workflow rereads checks, review, labels, head and base before a
   [SHA-bound squash request](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request).
   GitHub enforces the expected head and active rules at merge time. The API

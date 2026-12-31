@@ -4,6 +4,29 @@ This document defines the test strategy for OpenSymphony. For local operating
 procedures, doctor guidance, rehydration, diagnostics, packaging, and safety
 notes, see [operations.md](operations.md).
 
+### Mac trial checks
+
+Run `node --test trial/check-plan.test.mjs` for the required journey plans.
+Run `trial/check-linked` for the launch, worker and completion guards.
+It exercises the real Mac hooks with a synthetic verifier. It checks ticket
+results, rejects missing, stale, skipped and failed outcomes and requires
+a separate success and recovery replay on a clean combined candidate.
+It also checks an extra committed file, a missing change, a later edit,
+executable permissions, conflicting ticket results and withdrawal while
+the host saves evidence. A clean Git status alone cannot prove that the
+combined checkout contains only the verified changes.
+Use an independent product verifier for actual behaviour, as described in
+[the Mac trial](../trial/linked.md#verify-each-build). With Python
+3.12 or later and PyYAML 6.0.2 or later, run
+`python3 -B -m unittest discover -s .agents/skills/convert-tasks-to-linear/tests`
+for offline publication recovery and label handling. Both use a fake tracker.
+The launch test checks fresh processes, unrelated activity during a hold,
+one decision shared across two tickets and changes after launch approval.
+It rejects a damaged answer file, another conversation or a third run.
+For a live continuation, compare the conversation ID, incremental tokens
+and tested result across restarts. A queued retry alone is not a model run.
+Check the real project separately before claiming live delivery.
+
 ## 1. Testing philosophy
 
 OpenSymphony sits at the intersection of:
@@ -181,6 +204,14 @@ Current implementation:
 - `tests/live_pinned_server.rs` provides an opt-in live integration check against the pinned `openhands-agent-server==1.24.0` surface for external-mode auth success and failure
 - `tests/issue_session_runner.rs` now covers continuation reuse, already-running conversation wait/retry behavior, launch reporting for reused running conversations before prior-turn drain completes, delayed `/run` conflicts that surface an active prior turn only after attach, missing-conversation recreation that stays on continuation guidance, **simplified conversation resumption that reuses conversations as-is without LLM config drift checks**, configured `persistence_dir_relative` handling, terminal-error normalization, and temp-repo smoke execution
 - `tests/supervisor.rs` now covers startup rejection when a foreign ready server is already bound to the supervised target port
+- For [checks from an independent app](review-gated-auto-merge.md#add-a-check-from-a-separate-github-app),
+  test the same job name under the wrong app, a changed source on the second
+  read and a removed rule. With green checks on an open PR, move the destination
+  and confirm the read-only audit holds the older combination. Repeat with
+  missing ancestry, a PR that still names the previous destination, a live
+  branch change during the final read and a refreshed proposal.
+  Run `cargo test --locked --test update review_gate`
+  to check that updating a checkout preserves its app settings.
 - Run `python3 -B .github/scripts/test_review_gate.py` for offline review,
   CI and head-change fixtures. Run `actionlint .github/workflows/review-gated-auto-merge.yml`
   for workflow syntax and `cargo test --locked --test update --test help`

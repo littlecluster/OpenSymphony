@@ -1002,6 +1002,30 @@ fn review_gate_is_offline_opt_in_and_idempotent() {
         json.replace("review-gated", "manual")
     );
     assert!(run(&off).status.success());
+    // Installing or disabling the helper must preserve the independent verifier.
+    let separate = serde_json::json!([{"name":"journey", "app_id":12345}]);
+    let mut with_app: serde_json::Value = serde_json::from_str(&json).expect("policy");
+    with_app["app_checks"] = separate.clone();
+    fs::write(&policy, with_app.to_string()).expect("app policy");
+    for args in [&apply[..], &off, &on] {
+        assert!(run(args).status.success());
+        let actual: serde_json::Value =
+            serde_json::from_slice(&fs::read(&policy).expect("policy")).expect("json");
+        assert_eq!(actual["app_checks"], separate);
+    }
+    for check in [
+        serde_json::json!({"name":"journey", "app_id":0}),
+        serde_json::json!({"name":"rust", "app_id":12345}),
+        serde_json::json!({"name":"code-review-clean", "app_id":12345}),
+    ] {
+        with_app["app_checks"][0] = check;
+        fs::write(&policy, with_app.to_string()).expect("app policy");
+        assert!(!run(&on).status.success());
+        assert_eq!(
+            fs::read_to_string(&policy).expect("policy"),
+            with_app.to_string()
+        );
+    }
     assert!(!root.join(".opensymphony").exists());
 }
 
