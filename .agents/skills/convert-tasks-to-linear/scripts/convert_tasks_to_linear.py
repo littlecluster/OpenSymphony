@@ -89,6 +89,7 @@ class Package:
     repository_mode: str
     repository_aliases: set[str]
     local_trial: bool = False
+    omit_estimates: bool = False
 
 
 class ValidationError(Exception):
@@ -181,6 +182,9 @@ def load_package(repo_root: Path, manifest_path: Path) -> Package:
     local_trial = manifest.get("localTrial", False)
     if not isinstance(local_trial, bool):
         errors.append("manifest field localTrial must be a boolean")
+    omit_estimates = manifest.get("omitEstimates", False)
+    if not isinstance(omit_estimates, bool):
+        errors.append("manifest field omitEstimates must be a boolean")
     planning_wave = require_non_empty_string(manifest, "planningWave", errors)
     tasks_dir = require_non_empty_string(manifest, "tasksDir", errors)
     milestones = normalize_milestones(manifest.get("milestones"), errors)
@@ -232,6 +236,7 @@ def load_package(repo_root: Path, manifest_path: Path) -> Package:
         repository_mode=repository_mode,
         repository_aliases={alias.strip() for alias in configured_repository_aliases},
         local_trial=local_trial,
+        omit_estimates=local_trial or omit_estimates,
     )
 
 
@@ -626,6 +631,8 @@ def print_dry_run(package: Package) -> None:
     print_validation_summary(package)
     if package.local_trial:
         print("Local trial: no estimates, project overview edits or pull requests.")
+    elif package.omit_estimates:
+        print("Omitting estimates from Linear writes.")
     print()
     print("Milestones:")
     for milestone in package.milestones:
@@ -735,7 +742,9 @@ def recover_publication(
                 "projectId": project["id"], "teamId": team["id"]}
     # Detect a changed task body even if the wave and all identifiers are unchanged.
     tasks = [{k: v for k, v in asdict(task).items() if k != "path"} for task in package.tasks.values()]
-    content = json.dumps([package.local_trial, package.milestones, tasks], sort_keys=True)
+    # Preserve the identity of existing publications in both original modes.
+    mode = "omitEstimates" if package.omit_estimates and not package.local_trial else package.local_trial
+    content = json.dumps([mode, package.milestones, tasks], sort_keys=True)
     identity["packageSHA256"] = hashlib.sha256(content.encode()).hexdigest()
     pending = path.with_suffix(".pending.yaml")
     matches = issues_by_provenance(project, package.planning_wave)
@@ -947,7 +956,7 @@ def ensure_issues(
                 "title": task.title,
                 "description": body,
                 "priority": task.priority,
-                **({} if package.local_trial else {"estimate": task.estimate}),
+                **({} if package.omit_estimates else {"estimate": task.estimate}),
             }
             if task.parent:
                 input_data["parentId"] = issue_map[task.parent]["id"]
@@ -1150,11 +1159,7 @@ def update_issue(client: LinearClient, issue_id: str, input_data: dict[str, Any]
         {"id": issue_id, "input": update_input},
         allow_errors=True,
     )
-    if data.get("errors") and "estimate" in json.dumps(data["errors"]).lower():
-        retry_input = dict(update_input)
-        retry_input.pop("estimate", None)
-        data = client.call("issue_update.graphql", {"id": issue_id, "input": retry_input})
-    elif data.get("errors"):
+    if data.get("errors"):
         raise LinearError(f"failed to update issue {issue_id}: {json.dumps(data['errors'], indent=2)}")
     update = data["data"]["issueUpdate"]
     if update.get("success") is not True or (update.get("issue") or {}).get("id") != issue_id:
@@ -1203,7 +1208,7 @@ def rewrite_issue_bodies(
                 "projectMilestoneId": milestone_map[task.milestone]["id"],
                 "description": body,
                 "priority": task.priority,
-                **({} if package.local_trial else {"estimate": task.estimate}),
+                **({} if package.omit_estimates else {"estimate": task.estimate}),
             },
         )
     print(f"rewrote issue bodies for project {project_slug}")
@@ -1234,7 +1239,7 @@ def issue_body(package: Package, task: Task, issue_map: dict[str, dict[str, Any]
             f"- Areas: {', '.join(area_label_name(area) for area in task.areas) if task.areas else 'None'}\n"
             f"- Repository: {repository_label_name(task.repository_aliases[0]) if task.repository_aliases else 'None'}\n"
             f"- Priority: {PRIORITY_NAMES.get(task.priority, task.priority)}"
-            + ("" if package.local_trial else f"\n- Estimate: {task.estimate}"),
+            + ("" if package.omit_estimates else f"\n- Estimate: {task.estimate}"),
             "## Definition of Done\n\n"
             "- All acceptance criteria above are satisfied.\n"
             + (

@@ -103,6 +103,16 @@ stops launch. For upgrades, stop existing work, review the new
 pair and repeat the isolation test. Keep the installation unchanged while
 workers run. This check assumes a trusted Mac account and Docker service.
 
+Never switch an active project back to an older launcher in place. Earlier
+versions can ignore STOP or a withdrawn launch. Keep the stopped installation,
+decisions, usage and evidence intact. For diagnosis, use a separate offline
+copy without project settings, credentials or a signed-in worker. Require a
+reviewed fix and a fresh approval before returning to live work.
+
+Keep every workspace in the current launch in place through
+`trial/mac finish COMMIT`. Before a restart with fewer tickets, follow
+[Retain completed work](../linked.md#retain-completed-work).
+
 On Macs with multiple accounts the wrapper prefers the current user's
 Docker Desktop socket, including during tests with a temporary home.
 The system socket can point to the last account that started Docker.
@@ -196,6 +206,13 @@ From the repository root, create the host stop flag with
 during the worker process and again before accepting results. If the
 reviewed launch file changes during work, the wrapper also asks Docker
 to stop that attempt. Never edit a launch file to resume a stopped job.
+
+A separate process watches for the launcher exiting unexpectedly. It stops
+only the named container for this attempt. The host keeps its name in
+`var/trial/active-worker` until shutdown. While that file remains, a new
+start and verification are blocked. If the file survives a crash, confirm
+that the process and named container have gone before archiving the file.
+Keep STOP in place during recovery.
 
 Check that the worker and its container actually exited. If Docker or the
 host failed, keep the job on hold until you can account for both. Check

@@ -132,6 +132,12 @@ adds short HTML comments to Linear issue descriptions as a recovery aid:
 <!-- task-source-id: TASK-001 -->
 ```
 
+For a team that has disabled estimates, set `omitEstimates: true` in the
+manifest before the first publication. Keep the task estimates in the
+source files for planning. This omits them from Linear writes and preserves
+the normal pull request and project overview rules. Keep the setting fixed
+during recovery. Reconcile any uncertain write before trying again.
+
 For a disposable local-only exercise, a manifest may set `localTrial: true`.
 It keeps estimates out of tracker writes, leaves the project overview alone
 and ends at independent local review. It still publishes the listed issues,

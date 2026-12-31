@@ -40,6 +40,7 @@ Dir.mktmpdir('runtime-') do |dir|
     fi
     case "$*" in
       'image inspect --format {{.Id}} node:20') cat "$FIXTURE/image" ;;
+      'container ls -a --filter name=^/trial-'*) test -f "$FIXTURE/end" && test ! -f "$FIXTURE/lost" ;;
       'run '*) printf '%s\n' "$@" >> "$FIXTURE/record" ;;
       *) exit 1 ;;
     esac
@@ -98,19 +99,37 @@ Dir.mktmpdir('runtime-') do |dir|
   require 'digest'
   watch_env = env.merge('TRIAL_PROJECT_SHA256' => Digest::SHA256.file(approval).hexdigest)
   File.write("#{root}/pause", '')
-  %w[stop approval].each do |cause|
+  %w[hard stop lost approval].each do |cause|
     Open3.popen3(watch_env, '/usr/bin/ruby', "#{host}/runtime.rb", 'watch', "#{root}/docker",
                  '--rm', unsetenv_others: true) do |_, _, errors, child|
       Timeout.timeout(4) do
         sleep 0.02 until File.file?("#{root}/active")
-        File.write(cause == 'stop' ? flag : approval, 'withdrawn')
-        raise 'Withdrawal ignored' if child.value.success? || !errors.read.include?('Trial stopped during work')
+        File.write("#{root}/lost", '') if cause == 'lost'
+        if cause == 'hard'
+          Process.kill('KILL', child.pid)
+          raise 'Watcher survived SIGKILL' unless child.value.signaled?
+          sleep 0.02 until File.file?("#{root}/end")
+        else
+          File.write(cause == 'approval' ? approval : flag, 'withdrawn')
+          raise 'Withdrawal ignored' if child.value.success?
+        end
+        marker = File.join(state, 'active-worker')
+        if cause == 'lost'
+          raise 'Unknown shutdown accepted' unless errors.read.include?('shutdown unconfirmed') && File.file?(marker)
+          File.unlink(flag)
+          check.call(false, 'Worker still active')
+          File.unlink("#{root}/lost")
+          File.unlink(marker)
+        else
+          raise 'Withdrawal ignored' unless errors.read.include?('Trial stopped during work')
+          raise 'Worker still active' if File.exist?(marker)
+        end
         raise 'New session affected' unless File.read("#{root}/active").strip.match?(/\Atrial-[a-f0-9]{32}\z/)
         %w[active attempt end].each { |name| File.unlink("#{root}/#{name}") }
       end
     end
     File.unlink(flag) if File.exist?(flag)
   end
-  puts 'Stopped before launch and during work. Changed approval held. Retried only the stop.'
+  puts 'Stopped before launch, during work and after SIGKILL. Changed approval held. Retried only the stop.'
   puts 'Pinned start and repeat passed. Missing/unreviewed pin, changed image, changed binary, hidden file and symlink held.'
 end

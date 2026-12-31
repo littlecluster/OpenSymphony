@@ -108,6 +108,7 @@ if ARGV == ['login']
 end
 identifier = /\A[A-Z][A-Z0-9_]*-[1-9]\d*\z/
 abort 'Trial stopped' if File.exist?(File.join(state, 'STOP')) && %w[run run-linked verify-start verify-result finish save-run].include?(action)
+Journey.check_idle(state) if %w[run run-linked verify-start].include?(action)
 if ARGV == ['verify-result']
   Journey.verify(state, issue: File.basename(Dir.pwd))
   exit
@@ -232,6 +233,7 @@ if action == 'verify-start'
     TrialApproval.read_file(File.join(control, 'WORKFLOW.md')) == TrialApproval.workflow(workflow, current) &&
     TrialApproval.read_file(File.join(control, 'config.yaml')) == File.read(File.join(__dir__, 'config.yaml'))
   verify_checkout(current.fetch('seed_commit'), File.join(state, 'seed'))
+  TrialApproval.check_brief(state, current, issue, first: true) unless current.key?('resume_once')
   Journey.record_latest(state, issue)
   answers = TrialApproval.answer_file(state, issue, launch_sha, reviewed.fetch(issue))
   puts answers if answers

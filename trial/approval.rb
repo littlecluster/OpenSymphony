@@ -75,8 +75,10 @@ module TrialApproval
 
   # A trusted host verifier retains the exact report outside the checkout.
   # Neither the ticket nor the report gets to choose the required checks.
-  def proof(state, project, issue, ticket, scope, questions)
-    rule = project.fetch('dependencies').fetch(issue)
+  def release_report(state, project, issue, name, predecessor, scope, questions, commit: nil)
+    rule = project.fetch('dependencies')[issue]
+    abort 'Missing prerequisite rule' unless rule && rule['requires'] == name
+    abort 'Prerequisite commit changed' if commit && rule['verified_commit'] != commit
     expected = rule['proof']
     abort 'Missing prerequisite proof' unless expected.is_a?(Hash) &&
       expected.keys.sort == %w[base_commit checker_sha256 checks report_sha256 run_id] &&
@@ -86,7 +88,6 @@ module TrialApproval
     checks = expected['checks']
     abort 'Invalid required checks' unless checks.is_a?(Array) && !checks.empty? && checks.uniq == checks &&
       checks.all? { |key| key.is_a?(String) && !key.strip.empty? }
-    name = ticket.fetch('requires')
     planned = Journey.ticket_checks(scope, name).map { |c| c.fetch('id') }
     abort 'Prerequisite evidence must match the planned checks and verifier' unless
       checks.sort == planned.sort && expected['checker_sha256'] == scope.dig('tests', 'checker_sha256')
@@ -96,7 +97,7 @@ module TrialApproval
     bytes = read_file(path)
     abort 'Prerequisite evidence changed' unless Digest::SHA256.hexdigest(bytes) == expected['report_sha256']
     required = expected.slice('base_commit', 'checker_sha256', 'run_id').merge(
-      'format' => 'trial.v1', 'project' => project.fetch('id'), 'ticket' => ticket.fetch('predecessor'),
+      'format' => 'trial.v1', 'project' => project.fetch('id'), 'ticket' => predecessor,
       'plan' => scope.slice('journey', 'revision', 'source_sha256', 'target'), 'decisions' => answers,
       'commit' => rule.fetch('verified_commit'), 'checks' => checks.to_h { |key| [key, 'pass'] })
     report = JSON.parse(bytes)
@@ -108,14 +109,51 @@ module TrialApproval
       expected['base_commit'] != rule['verified_commit'] &&
       system(env, '/usr/bin/git', '-C', seed, 'merge-base', '--is-ancestor', expected['base_commit'],
              rule['verified_commit'], unsetenv_others: true, out: File::NULL, err: File::NULL)
-    latest = Journey.receipt(state, scope, questions, name)
-    Journey.check_completed_run(state, latest, allow_retained: true)
-    abort 'Prerequisite checkout differs from the verified work' unless
-      latest['ticket'] == ticket.fetch('predecessor') && latest['base'] == expected['base_commit'] &&
-      latest['product_sha256'] == Journey.fingerprint(Journey.files(seed))
-    expected.merge('verified_run' => latest.fetch('run_id'))
+    expected
   rescue JSON::ParserError
     abort 'Invalid prerequisite evidence'
+  end
+
+  # Use the same planned link and exact-commit check at dispatch and assembly.
+  def checked_parent(state, project, scope, questions, child)
+    tests = scope.fetch('tests')
+    ids = tests.fetch('ticket_by_issue')
+    issue = child.fetch('issue')
+    parents = tests.fetch('requires').fetch(ids.fetch(issue))
+    if parents.empty?
+      abort 'Unexpected prerequisite run' if child.key?('predecessor_run')
+      return
+    end
+    abort 'Invalid prerequisite chain' unless parents.size == 1 && (name = ids.key(parents.first))
+    parent = yield(name)
+    abort 'Prerequisite run changed' unless child['predecessor_run'] == parent.fetch('run_id')
+    earlier = release_report(state, project, issue, name, parent.fetch('ticket'),
+                             scope, questions, commit: child.fetch('base'))
+    abort 'Prerequisite base changed' unless parent.fetch('base') == earlier.fetch('base_commit')
+    parent
+  end
+
+  def proof(state, project, issue, ticket, scope, questions)
+    name = ticket.fetch('requires')
+    predecessor = ticket.fetch('predecessor')
+    expected = release_report(state, project, issue, name, predecessor, scope, questions)
+    latest = Journey.receipt(state, scope, questions, name)
+    seed = File.join(state, 'seed')
+    abort 'Prerequisite checkout differs from the verified work' unless
+      latest['ticket'] == predecessor && latest['base'] == expected['base_commit'] &&
+      latest['product_sha256'] == Journey.fingerprint(Journey.files(seed))
+    seen = {}
+    current = latest
+    while current
+      id = current.fetch('issue')
+      abort 'Invalid prerequisite chain' if seen[id]
+      seen[id] = true
+      Journey.check_completed_run(state, current, allow_retained: true)
+      current = checked_parent(state, project, scope, questions, current) do |parent|
+        Journey.receipt(state, scope, questions, parent)
+      end
+    end
+    expected.merge('verified_run' => latest.fetch('run_id'))
   end
 
   def develop_commit(state, directory)
@@ -169,8 +207,29 @@ module TrialApproval
     files = %w[WORKFLOW.md config.yaml model-policy.yaml ready.graphql mac approval.rb codex runtime.rb journey.rb check-plan.mjs]
     controls = files.map { |name| [name, Digest::SHA256.hexdigest(read_file(File.join(__dir__, name)))] }.to_h
     controls['runtime.pin'] = Digest::SHA256.hexdigest(read_file(File.join(state, 'runtime.pin')))
-    scope.merge('project_sha256' => fingerprint, 'task' => task, 'model' => model, 'effort' => effort,
-                'controls' => controls, 'seed_commit' => commit, 'tickets' => selected.sort.to_h)
+    launch = scope.merge('project_sha256' => fingerprint, 'task' => task, 'model' => model, 'effort' => effort,
+                         'controls' => controls, 'seed_commit' => commit, 'tickets' => selected.sort.to_h)
+    check_brief(state, launch, scope['resume_once']) if scope.key?('resume_once')
+    launch
+  end
+
+  # A continuation only delivers answers. The first prompt stays in the conversation.
+  def check_brief(state, launch, issue, first: false)
+    path = File.join(state, "first-#{issue}.json")
+    ticket = launch.fetch('tickets').fetch(issue).dup
+    answers = ticket.delete('decisions') || []
+    brief = launch.slice('journey', 'revision', 'source_sha256', 'target', 'tests', 'project_sha256',
+                         'task', 'model', 'effort', 'controls', 'seed_commit').merge('ticket' => ticket)
+    if first && !File.exist?(path)
+      File.open(path, 'wx', 0600) do |file|
+        file.write(JSON.generate(brief.merge('answers' => answers)))
+        file.fsync
+      end
+    end
+    original = JSON.parse(read_file(path), object_class: Journey::UniqueFields)
+    prior = original.fetch('answers')
+    abort 'Ticket differs from original brief' unless original == brief.merge('answers' => prior) &&
+      (first ? prior == answers : (prior - answers).empty?)
   end
 
   def authorised(state)

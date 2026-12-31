@@ -231,6 +231,7 @@ module Journey
 
   # Run under the scheduler lock. Never invent or modify a scheduler entry.
   def save_run(state, id)
+    check_idle(state)
     scope, questions = TrialApproval.decision(state)
     report = receipt(state, scope, questions, id)
     entry = check_completed_run(state, report)
@@ -250,16 +251,32 @@ module Journey
     abort 'Saved run differs' unless JSON.parse(TrialApproval.read_file(file), object_class: UniqueFields) == payload
   end
 
+  def check_idle(state, wait: false)
+    marker = File.join(state, 'active-worker')
+    # The scheduler kills its wrapper immediately before the single after_run hook.
+    if wait
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+      while File.file?(marker) && !File.symlink?(marker) && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        abort 'Verification stopped' if File.exist?(File.join(state, 'STOP'))
+        abort 'Launch changed during shutdown' unless TrialApproval.authorised(state).last == ENV['TRIAL_PROJECT_SHA256']
+        sleep 0.05
+      end
+    end
+    abort 'Worker still active or shutdown unconfirmed' if File.exist?(marker) || File.symlink?(marker)
+  end
+
   def binding_for(state, issue, commit)
+    check_idle(state)
     launch, sha = TrialApproval.authorised(state)
     scope, questions = TrialApproval.decision(state)
     project = TrialApproval.read_file(File.join(state, 'project.json'))
+    details = JSON.parse(project, object_class: UniqueFields)
     tickets = launch.fetch('tickets')
     current = TrialApproval.snapshot(state, scope, Digest::SHA256.hexdigest(project), launch.fetch('task'),
                                      launch.fetch('model'), launch.fetch('effort'), tickets, finished: launch)
     abort 'Launch or test inputs changed' unless current == launch
     proof = { 'launch_sha256' => sha, 'source_sha256' => scope.fetch('source_sha256'), 'issue' => issue,
-              'decision_sha256' => scope.fetch('decision_sha256'), 'project' => JSON.parse(project).fetch('id'),
+              'decision_sha256' => scope.fetch('decision_sha256'), 'project' => details.fetch('id'),
               'checker_sha256' => scope.dig('tests', 'checker_sha256'), 'commit' => commit, 'base' => launch['seed_commit'] }
     relevant = issue ? [issue] : scope.dig('tests', 'ticket_by_issue').keys
     proof['decisions'] = questions.select { |q| !(q['issues'] & relevant).empty? }
@@ -285,8 +302,10 @@ module Journey
     else
       path = File.join(state, 'candidate')
       clean_candidate(path, commit)
-      reports = relevant.map { |id| receipt(state, scope, questions, id) }
+      by_issue = relevant.to_h { |id| [id, receipt(state, scope, questions, id)] }
+      reports = by_issue.values
       reports.each do |r|
+        TrialApproval.checked_parent(state, details, scope, questions, r) { |parent| by_issue.fetch(parent) }
         active = tickets[r['issue']]
         check_completed_run(state, r, allow_retained: active.nil?)
         next unless active
@@ -321,6 +340,7 @@ module Journey
   end
 
   def verify(state, issue: nil, commit: nil)
+    check_idle(state, wait: true) if issue
     abort 'Verification stopped' if File.exist?(File.join(state, 'STOP'))
     binding = binding_for(state, issue, commit)
     path, checks, proof = binding
@@ -347,6 +367,7 @@ module Journey
     abort 'Inputs changed during verification' unless !File.exist?(File.join(state, 'STOP')) &&
       binding == binding_for(state, issue, commit)
     still_approved = lambda do
+      check_idle(state)
       abort 'Launch changed while saving proof' unless TrialApproval.authorised(state).last == proof['launch_sha256'] &&
         !File.exist?(File.join(state, 'STOP'))
     end

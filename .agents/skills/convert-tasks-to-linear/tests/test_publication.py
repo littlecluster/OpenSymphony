@@ -135,7 +135,9 @@ class Publication(unittest.TestCase):
 
         with self.assertRaises(converter.LinearError):
             converter.create_issue(PartialReply(), {"estimate": 1}, "Sample")
-        self.assertEqual(calls, ["issue_create.graphql"])
+        with self.assertRaises(converter.LinearError):
+            converter.update_issue(PartialReply(), "committed", {"estimate": 1})
+        self.assertEqual(calls, ["issue_create.graphql", "issue_update.graphql"])
 
     def rehearse(self, fault, saved_issues):
         tracker = FakeLinear(fault)
@@ -221,6 +223,27 @@ class Publication(unittest.TestCase):
                 mapping.write_text(yaml.safe_dump(saved))
                 must_hold()
 
+    def test_team_without_estimates_keeps_normal_pr_scope(self):
+        tracker = FakeLinear(None)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_package(root)
+            manifest = root / "tasks/task-package.yaml"
+            original = manifest.read_text()
+            manifest.write_text(original + 'omitEstimates: "false"\n')
+            with self.assertRaises(converter.ValidationError):
+                converter.load_package(root, manifest)
+            manifest.write_text(original + "omitEstimates: true\n")
+            package = converter.load_package(root, manifest)
+            mapping = root / "tasks/publish.yaml"
+            with patch.object(converter, "LinearClient", return_value=tracker), contextlib.redirect_stdout(io.StringIO()):
+                converter.apply_to_linear(package, PROJECT_SLUG, "TEST", mapping, False)
+                converter.apply_to_linear(package, PROJECT_SLUG, "TEST", mapping, False)
+                self.assertEqual(tracker.writes.count("issue_create.graphql"), 3)
+                for issue in tracker.issues.values():
+                    self.assertNotIn("estimate", issue)
+                    self.assertIn("A PR implementing", issue["description"])
+
     def test_local_trial_stops_at_review_and_preserves_overview(self):
         tracker = FakeLinear(None)
         with tempfile.TemporaryDirectory() as directory:
@@ -261,6 +284,9 @@ class Publication(unittest.TestCase):
 
             publish()
             writes = list(tracker.writes)
+            package.omit_estimates = True
+            publish()
+            package.omit_estimates = False
             task = package.tasks["DEMO-2"]
             original = task.body
             task.body += "Changed scope."

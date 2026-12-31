@@ -4,6 +4,7 @@ require 'fileutils'
 require 'json'
 require 'open3'
 require 'tmpdir'
+require 'timeout'
 require 'yaml'
 require 'digest'
 require_relative 'journey'
@@ -196,6 +197,7 @@ Dir.mktmpdir('linked-') do |dir|
     when 'lie' then results.last[:observed] = 'Unexpected outcome'
     when 'crash' then exit 1
     when 'withdraw' then File.write('STOP', 'Stop this verification')
+    when 'lose-proof' then File.unlink('DEMO-1.verified.json')
     when 'mutate' then File.write(File.join(input.fetch('path'), 'changed'), 'changed during test')
     when 'ambiguous'
       puts '{"results":[],"results":[]}'
@@ -501,6 +503,10 @@ Dir.mktmpdir('linked-') do |dir|
   save_questions.call(resolved.merge(issues: ids))
   run.call(true, 'approved=|DEMO-1,DEMO-2,DEMO-10.', 'run-linked', *ids)
   resumed = scheduler_env.call
+  first_brief = File.join(state, 'first-DEMO-10.json')
+  start.call(independent, resumed, 'original brief')
+  # A separate first launch for the answered-ticket fixture.
+  File.rename(first_brief, first_brief + '.initial')
   start.call(independent, resumed)
   answer_path = File.join(state, 'answers', "DEMO-10-#{resumed.fetch('TRIAL_PROJECT_SHA256')}.json")
   expected = { 'Q-1' => { 'question' => 'Which day?', 'answer' => 'Use Tuesday', 'reason' => 'One fixed day' } }
@@ -531,12 +537,24 @@ Dir.mktmpdir('linked-') do |dir|
   history.call(1, 'other')
   expect(env, false, 'one prior run', File.join(trial, 'mac'), 'preview', task, 'DEMO-10')
   history.call(1, 'session')
+  File.rename(first_brief, first_brief + '.saved')
+  expect(env, false, 'Missing or unsafe first-', File.join(trial, 'mac'), 'preview', task, 'DEMO-10')
+  File.rename(first_brief + '.saved', first_brief)
+  saved_decision = File.read(decision)
+  File.write(decision, saved_decision.sub('Use Tuesday', 'Use Friday'))
+  expect(env, false, 'original brief', File.join(trial, 'mac'), 'preview', task, 'DEMO-10')
+  File.write(decision, saved_decision)
+  change.call('description', 'Different task, same ID')
+  expect(env, false, 'original brief', File.join(trial, 'mac'), 'preview', task, 'DEMO-10')
+  queue.call(['DEMO-10'])
   expect(env, false, 'approved task', File.join(trial, 'mac'), 'preview', routine, 'DEMO-10')
   run.call(true, 'approved=DEMO-10|.', 'run', 'DEMO-10')
   raise 'Mixed resume lost the risk choice' unless profile.call == %w[gpt-6.3-astra high]
   raise 'Wrong restart limit' unless YAML.safe_load(File.read(generated)).dig('agent', 'max_runs_per_issue') == 2
   single = scheduler_env.call
   start.call(independent, single)
+  File.rename(first_brief, first_brief + '.answered')
+  File.rename(first_brief + '.initial', first_brief)
   history.call(2, 'session')
   start.call(independent, single, 'one prior run')
   puts 'One approved continuation allowed. Wrong conversation, missing answer, group and third run refused.'
@@ -603,6 +621,47 @@ Dir.mktmpdir('linked-') do |dir|
   stopped.call(first, 'failed')
   complete.call(first, first_env, 'did not complete')
   stopped.call(first)
+  activity = File.join(state, 'active-worker')
+  File.write(activity, 'waiting for Docker')
+  start.call(first, first_env, 'Worker still active')
+  complete.call(first, first_env, 'Worker still active')
+  first_grant = File.read(permit)
+  File.write(permit, JSON.generate(JSON.parse(first_grant).merge('authorised' => false)))
+  complete.call(first, first_env, 'withdrawn')
+  File.write(permit, first_grant)
+  flag = File.join(state, 'STOP')
+  File.write(flag, 'stop')
+  complete.call(first, first_env, 'Trial stopped')
+  File.unlink(flag)
+  File.unlink(activity)
+  # The scheduler kills the app-server wrapper, then invokes after_run just once.
+  docker = File.join(root, 'slow-docker')
+  File.write(docker, <<~'SH')
+    #!/bin/sh
+    case "$1" in
+      run) touch "$FIXTURE/running"
+           for i in 1 2 3 4 5; do
+             sleep 1
+             test ! -f "$FIXTURE/stopped" || exit 0
+           done
+           exit 1 ;;
+      kill) touch "$FIXTURE/stopped" ;;
+      container) test -f "$FIXTURE/stopped" ;;
+      *) exit 1 ;;
+    esac
+  SH
+  File.chmod(0700, docker)
+  Open3.popen3(first_env.merge('FIXTURE' => root), '/usr/bin/ruby', File.join(trial, 'runtime.rb'),
+               'watch', docker, '--rm', unsetenv_others: true) do |_, _, errors, wrapper_process|
+    Timeout.timeout(10) do
+      sleep 0.02 until File.file?(File.join(root, 'running'))
+      Process.kill('KILL', wrapper_process.pid)
+      raise 'Wrapper survived' unless wrapper_process.value.signaled? && File.file?(activity)
+      complete.call(first, first_env)
+      raise 'No confirmed shutdown' unless !File.exist?(activity) && errors.read.include?('Trial stopped during work')
+    end
+  end
+  puts 'The single after_run hook waited for delayed Docker shutdown after SIGKILL.'
   where = File.join(first, '.opensymphony/worker-disposition.json')
   File.write(where, JSON.generate(schema_version: 1, status: 'waiting', waiting_for: 'human', reason: 'Ask the owner'))
   complete.call(first, first_env, 'Pending worker decision')
@@ -722,6 +781,7 @@ Dir.mktmpdir('linked-') do |dir|
   File.write(old_record, previous + ' ')
   expect(env, false, 'Retained run changed', *preview)
   File.write(old_record, previous)
+  File.write(policy, normal.sub('max_tokens_per_issue: null', 'max_tokens_per_issue: 1000'))
   puts 'The retained continuation passed before and after cleanup. Missing settlement, changed worker and two copies held.'
   run.call(true, 'approved=DEMO-2|.', 'run', successor)
   brief = File.read(generated)
@@ -784,7 +844,6 @@ Dir.mktmpdir('linked-') do |dir|
   expect(env, false, 'No current ticket proof', *finish)
   queue.call([successor], false, project[:id], blocked_by.call('Done', 'completed'))
   # A separate continuation must keep the original ticket's proof usable.
-  File.write(policy, normal.sub('max_tokens_per_issue: null', 'max_tokens_per_issue: 1000'))
   verified_first = { "uuid-#{predecessor}" => settled.call(1) }
   answer = resolved.merge(issues: [successor])
   save_questions.call(answer)
@@ -810,6 +869,7 @@ Dir.mktmpdir('linked-') do |dir|
   run.call(true, 'approved=DEMO-10|.', 'run', 'DEMO-10')
   last = scheduler_env.call
   File.rename(independent, File.join(root,'previous-list'))
+  File.rename(first_brief, File.join(root, 'previous-list.json'))
   FileUtils.mkdir_p(independent)
   Dir.chdir(independent) { expect(last, true, '', '/bin/sh', '-c', hooks.fetch('after_create')) }
   start.call(independent, last)
@@ -818,6 +878,62 @@ Dir.mktmpdir('linked-') do |dir|
   complete.call(independent, last)
   ready = verified_first.merge("uuid-#{successor}" => settled.call(2), 'uuid-DEMO-10' => settled.call(1))
   File.write(persisted, JSON.generate(dispatch: ready))
+  # Use the first two real receipts as prerequisites for a third start.
+  chain = <<~'RUBY'
+    state = ARGV.first
+    scope, questions = TrialApproval.decision(state)
+    scope['tests']['requires']['JOB-10'] = ['JOB-2']
+    parent = Journey.receipt(state, scope, questions, 'DEMO-2')
+    commit = TrialApproval.develop_commit(state, 'seed')
+    checks = %w[validate book]
+    proof = { 'base_commit' => parent['base'], 'checker_sha256' => parent['checker_sha256'], 'run_id' => 'run-02' }
+    bytes = JSON.generate(proof.merge(format: 'trial.v1', project: parent['project'], ticket: parent['ticket'],
+      plan: scope.slice('journey', 'revision', 'source_sha256', 'target'), decisions: parent['decisions'],
+      commit: commit, checks: checks.to_h { |id| [id, 'pass'] })) + "\n"
+    File.write(File.join(state, 'DEMO-2.verified.json'), bytes)
+    rule = { 'verified_commit' => commit, 'proof' => proof.merge('checks' => checks, 'report_sha256' => Digest::SHA256.hexdigest(bytes)) }
+    project = JSON.parse(File.read(File.join(state, 'project.json')))
+    project['dependencies']['DEMO-10'] = rule.merge('requires' => 'DEMO-2')
+    row = { 'requires' => 'DEMO-2', 'predecessor' => parent['ticket'] }
+    TrialApproval.proof(state, project, 'DEMO-10', row, scope, questions)
+  RUBY
+  third = ['/usr/bin/ruby', '-r', File.join(trial, 'approval.rb'), '-e', chain, state]
+  File.rename(seed, seed + '-original')
+  expect(env, true, '', 'git', 'clone', '-q', '--no-local', seed + '-original', seed)
+  FileUtils.cp(File.join(dependent, 'slot.txt'), seed)
+  expect(env, true, '', 'git', '-C', seed, '-c', 'user.name=Trial', '-c', 'user.email=test@localhost',
+         'commit', '-qam', 'Verified booking')
+  expect(env, true, '', *third)
+  File.rename(report_path, report_path + '.previous')
+  expect(env, false, 'Missing or unsafe DEMO-1.verified.json', *third)
+  File.write(report_path, retained + ' ')
+  expect(env, false, 'Prerequisite evidence changed', *third)
+  File.rename(report_path + '.previous', report_path)
+  binding = File.read(binding_file)
+  bind.call({})
+  expect(env, false, 'Missing prerequisite rule', *third)
+  bind.call(successor => rule.merge(verified_commit: original_base))
+  expect(env, false, 'Prerequisite commit changed', *third)
+  File.write(binding_file, binding)
+  expect(env, true, '', *third)
+  first_ref = File.read(pointer)
+  File.write(pointer, '{}')
+  expect(env, false, 'No current ticket proof for DEMO-1', *third)
+  replacement_id = 'e' * 32
+  replacement = JSON.generate(JSON.parse(original_proof).merge('run_id' => replacement_id)) + "\n"
+  File.write(File.join(state, "verification-#{replacement_id}.json"), replacement)
+  File.write(pointer, JSON.generate(run_id: replacement_id, sha256: Digest::SHA256.hexdigest(replacement)))
+  expect(env, false, 'Prerequisite run changed', *third)
+  File.write(pointer, first_ref)
+  save_questions.call(answer, question.merge(id: 'Q-8', issues: [predecessor]))
+  expect(env, false, 'Stale or failed ticket proof', *third)
+  File.write(decision, approved_answer)
+  File.write(persisted, JSON.generate(dispatch: ready.merge("uuid-#{predecessor}" => settled.call(1).merge(failed_runs: 1))))
+  expect(env, false, 'Unresolved scheduler wait', *third)
+  File.write(persisted, JSON.generate(dispatch: ready))
+  File.rename(seed, seed + '-third')
+  File.rename(seed + '-original', seed)
+  puts 'The third start checked both earlier receipts, exact commit reports, links and worker outcomes.'
   expect(env, false, 'Combined product differs', *finish)
   commit_candidate = lambda do
     expect(env, true, '', 'git', '-C', candidate, 'add', '-A')
@@ -828,7 +944,23 @@ Dir.mktmpdir('linked-') do |dir|
   FileUtils.cp(File.join(dependent, 'slot.txt'), candidate)
   FileUtils.cp(File.join(independent, 'list.txt'), candidate)
   commit_candidate.call
+  File.rename(report_path, report_path + '.away')
+  expect(env, false, 'Missing or unsafe DEMO-1.verified.json', *finish)
+  File.write(report_path, retained + ' ')
+  expect(env, false, 'Prerequisite evidence changed', *finish)
+  File.rename(report_path + '.away', report_path)
+  mode = File.join(state, 'mode')
+  File.write(mode, 'lose-proof')
+  expect(env, false, 'Missing or unsafe DEMO-1.verified.json', *finish)
+  File.unlink(mode)
+  File.write(report_path, retained)
   expect(env, true, 'passed 8 independent checks', *finish)
+  puts 'Final checks held missing or changed commit evidence, including loss during verification. Restoring it passed.'
+  expect(env, true, 'Saved the completed run', *save_run[0..1], 'DEMO-10')
+  moved = File.join(state, 'retained', 'DEMO-10')
+  File.rename(independent, moved)
+  expect(env, false, 'Ambiguous retained work', *finish)
+  File.rename(moved, independent)
   saved_last = File.join(state, 'retained', successor)
   File.rename(dependent, saved_last)
   expect(env, true, 'passed 8 independent checks', *finish)
@@ -918,7 +1050,6 @@ Dir.mktmpdir('linked-') do |dir|
   File.write(File.join(candidate, 'changed'), 'changed')
   expect(env, false, 'Wrong or dirty', *finish)
   File.unlink(File.join(candidate, 'changed'))
-  mode = File.join(state, 'mode')
   { 'missing' => 'Missing, duplicate', 'journey-only' => 'Missing, duplicate',
     'duplicate' => 'Missing, duplicate', 'old' => 'Wrong test run',
     'wrong' => 'Wrong test run', 'skip' => 'Failed checks', 'empty' => 'Failed checks', 'fail' => 'Failed checks',

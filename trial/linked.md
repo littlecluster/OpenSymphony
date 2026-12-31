@@ -143,12 +143,27 @@ run (two for an approved continuation). The scheduler can record a normal
 queued continuation as `preparation_failed`. The host accepts that specific
 record only with a matching, settled result. It grants no additional run.
 
+**Before a dependent start** the host follows the whole approved chain.
+For A → B → C, C needs current passing results and settled workers for
+both A and B. Keep each blocking rule and its separate exact-commit
+report. B must have started on the verified commit of A and still refer to
+the same passing run. A new question for A or a missing or changed report
+holds C until the chain is checked again.
+
+**When a turn ends** the scheduler closes the worker connection and asks
+for verification once. The ticket check waits up to five seconds for the
+supervisor to confirm Docker has stopped. If it cannot confirm shutdown,
+the result stays open. Do not retry the worker or remove the marker to
+clear this hold. Check the [recovery steps](portable/README.md) first.
+
 **At assembly** the host stops the scheduler, prepares a clean Git checkout in
 `var/trial/candidate` and runs `trial/mac finish COMMIT` with its exact full commit
 ID. This command requires every ticket's current proof and reruns the planned
 checks including success and recovery on the assembled product. It checks the
 approved starting history, current decisions and product files before and after
-testing. The host checks for STOP and rechecks the exact launch approval
+testing. Both scans also recheck each prerequisite report against the exact
+commit used to start the next ticket. A lost or changed report holds the
+whole journey even if the application tests passed. The host checks for STOP and rechecks the exact launch approval
 again after the final scan, just before saving either completed report.
 A failed command keeps the journey open. Save the actual command, outcome
 and report. This local result grants no tracker update, approval, merge or deployment.
@@ -264,6 +279,12 @@ launch approval is required. The launcher checks the persisted count
 and conversation before each start. The scheduler still owns both.
 Neither the launcher nor the operator should edit the run history.
 
+The host saves the original brief in `var/trial/first-ISSUE.json` at the
+first start. A continuation can add an answer. Changing the ticket, an
+earlier answer, the plan, checks, model, controls or starting version
+requires fresh work. If the original is missing, keep the conversation
+paused. Never recreate the record from today's ticket.
+
 This allows a second run of the same ticket. It does not allow a third
 run, a second simultaneous worker or any extra run for a different issue.
 Keep the grant and exact launch approval until the ticket check, saving
@@ -369,6 +390,12 @@ from the file comparison. Changing the private settings requires a restart.
 The model never receives the Linear key or the private settings file.
 
 ## Retain completed work
+
+Keep every ticket still listed in `launch.json` in its original workspace
+through `trial/mac finish COMMIT`. Saving a result records what the scheduler
+observed. It does not let the final check use a moved current workspace.
+If you are starting a smaller launch instead, use the steps below for the
+completed tickets that will be left out. A failed save stops the move.
 
 The worker guard refuses to archive a Codex thread once its ticket leaves
 the selected Todo set. A completed workspace left in the shared folder can

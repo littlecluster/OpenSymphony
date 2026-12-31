@@ -18,6 +18,10 @@ a pending record before creating an issue or dependency. On restart it checks
 the original project, team, task package and live issue identities. A missing
 reply or incomplete list needs reconciliation before another create.
 Keep the mapping and pending file together on one trusted host.
+For teams without estimates, set `omitEstimates: true` in the manifest
+before publishing. This keeps the normal review steps. An error on a
+create or update stops publication for reconciliation. The converter
+does not retry the write with different fields.
 
 The [Mac trial launcher](../trial/linked.md) checks the selected ticket text
 and the approved plan separately from publication. These checks do not

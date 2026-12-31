@@ -35,12 +35,51 @@ def watch(docker, args)
   end
   abort 'Trial stopped before launch' if withdrawn.call
   name = 'trial-' + SecureRandom.hex(16)
+  active = File.join(state, 'active-worker')
+  begin
+    File.open(active, 'wx', 0600) { |file| file.puts(name) }
+  rescue Errno::EEXIST
+    abort 'Worker still active or shutdown unconfirmed'
+  end
+  # The scheduler can SIGKILL its direct child. Keep Docker under a surviving supervisor.
+  owner = Process.pid
+  supervisor = fork
+  if supervisor
+    loop do
+      if (result = Process.waitpid2(supervisor, Process::WNOHANG))
+        exit(result.last.exitstatus || 1)
+      end
+      if interrupted
+        Process.kill('TERM', supervisor)
+        exit(Process.waitpid2(supervisor).last.exitstatus || 1)
+      end
+      sleep 0.1
+    end
+  end
+  if withdrawn.call || Process.ppid != owner
+    File.unlink(active)
+    abort 'Trial stopped before launch'
+  end
   pid = Process.spawn(docker, 'run', '--name', name, *args)
   stopped = false
   loop do
-    stopped ||= withdrawn.call
+    stopped ||= withdrawn.call || Process.ppid != owner
     if (result = Process.waitpid2(pid, Process::WNOHANG))
-      abort 'Trial stopped during work' if stopped || withdrawn.call
+      stopped ||= withdrawn.call || Process.ppid != owner
+      if stopped || !result.last.success?
+        # A disconnected Docker client can exit while the container is still running.
+        names = nil
+        10.times do
+          names, _, status = Open3.capture3(docker, 'container', 'ls', '-a', '--filter', "name=^/#{name}$", '--format', '{{.Names}}')
+          abort 'Docker shutdown unconfirmed' unless status.success?
+          break if names.empty?
+          system(docker, 'kill', name, in: File::NULL, out: File::NULL, err: File::NULL)
+          sleep 0.25
+        end
+        abort 'Docker shutdown unconfirmed' unless names.empty?
+      end
+      File.unlink(active)
+      abort 'Trial stopped during work' if stopped
       exit(result.last.exitstatus || 1)
     end
     # Withdrawal can race container creation. Retry only the stop while
