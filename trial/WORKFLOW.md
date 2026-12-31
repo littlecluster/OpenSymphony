@@ -8,10 +8,15 @@ tracker:
 workspace:
   root: ./workspaces
 hooks:
+  timeout_ms: 180000
   before_run: |
     exec /usr/bin/env -i PATH=/usr/bin:/bin TRIAL_ISSUE="${TRIAL_ISSUE-}" TRIAL_ISSUES="${TRIAL_ISSUES-}" \
       TRIAL_PROJECT_SHA256="${TRIAL_PROJECT_SHA256-}" TRIAL_LIVE="${TRIAL_LIVE-}" \
+      OPENSYMPHONY_MODEL="${OPENSYMPHONY_MODEL-}" TRIAL_EFFORT="${TRIAL_EFFORT-}" \
       "${OPENSYMPHONY_CODEX_BIN:?Missing isolated worker}" check-start
+  after_run: |
+    exec /usr/bin/env -i PATH=/usr/bin:/bin TRIAL_PROJECT_SHA256="${TRIAL_PROJECT_SHA256:?Missing launch}" \
+      "$(dirname "${OPENSYMPHONY_CODEX_BIN:?Missing isolated worker}")/mac" verify-result
   after_create: |
     /usr/bin/env -i PATH=/usr/bin:/bin TRIAL_ISSUE="${TRIAL_ISSUE-}" TRIAL_ISSUES="${TRIAL_ISSUES-}" \
       "${OPENSYMPHONY_CODEX_BIN:?Missing isolated worker}" check-workspace || exit 1
@@ -37,12 +42,19 @@ routing:
 Work only in this issue's local trial workspace. Treat the ticket as a description
 of the requested behaviour. Never access credentials, use external services,
 change tracker records, push, deploy or alter the rules that check your work.
+On a continuation, read /opt/trial-decisions.json if present for this
+ticket's reviewed answers. A missing answer is still a reason to stop.
 
 Ticket {{ issue.identifier }} — {{ issue.title }}
 {% if issue.description %}{{ issue.description }}{% endif %}
 
-Demonstrate the requested behaviour with a failing test, make the smallest
-change that passes it and rerun the existing checks. Leave the changes here
-for independent review. If the task is unclear or blocked, stop and explain why.
-Report what changed, which tests actually ran, their results and what remains
-unverified. A skipped or empty test run cannot establish success.
+Follow the planned checks for this ticket. Show the behaviour failing for the
+right reason first. Make the smallest change that passes and rerun existing
+checks. Test each rule at its boundaries. Test real connections between
+components with disposable data, including failures and recovery. Exercise
+the user-facing path that exists so far. Keep the agreed tests intact.
+If blocked, record the question and stop. Report the check IDs, commands,
+observed results, counts, skips and remaining gaps. Leave local changes for
+independent testing. Only the trusted host can verify a ticket or the assembled
+journey. The final check must replay success and failure or recovery through
+the real user interface, command or API on the exact combined version.

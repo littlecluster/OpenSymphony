@@ -13992,6 +13992,76 @@ async fn productive_runs_keep_continuing() {
 }
 
 #[tokio::test]
+async fn one_answer_after_restart_wakes_only_its_ticket_in_a_single_worker_queue() {
+    let mut sim = WaitSim::new("In Progress");
+    sim.config.max_concurrent_agents = 1;
+    for (id, name, created) in [("lin-31", "COE-31", 1), ("lin-32", "COE-32", 2)] {
+        let tracker = sim.scheduler.tracker_mut();
+        tracker
+            .active
+            .push(tracker_issue(id, name, "In Progress", created));
+        tracker.states.insert(
+            id.into(),
+            tracker_state_snapshot(id, name, "In Progress", "started", created),
+        );
+    }
+    sim.restart(false);
+    sim.poll().await;
+    for (index, reason) in [WaitReason::Human, WaitReason::Human, WaitReason::Checks]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(sim.launches(), index + 1);
+        sim.work = true;
+        sim.then_wait = Some(waiting_for(reason));
+        sim.poll().await;
+    }
+    sim.run_minutes(2).await;
+    assert_eq!(sim.launches(), 3);
+    assert_eq!(
+        sim.scheduler.worker().launches[2].issue.id.as_str(),
+        "lin-32"
+    );
+
+    let event = |id: &str, kind, at| ExternalEvent {
+        id: id.into(),
+        kind,
+        at: Some(ts(at)),
+        worker_identity: false,
+    };
+    sim.scheduler.tracker_mut().pull_events.insert(
+        "lin-30".into(),
+        vec![
+            event("stale", ExternalEventKind::HumanFeedback, 1),
+            event("automated", ExternalEventKind::BotComment, sim.now),
+        ],
+    );
+    sim.restart(false);
+    sim.run_minutes(2).await;
+    assert_eq!(sim.launches(), 3);
+
+    sim.scheduler.tracker_mut().pull_events.insert(
+        "lin-31".into(),
+        vec![event("answer", ExternalEventKind::HumanFeedback, sim.now)],
+    );
+    sim.work = true;
+    sim.then_wait = Some(waiting_for(WaitReason::Checks));
+    sim.run_minutes(2).await;
+    assert_eq!(sim.launches(), 4);
+    assert_eq!(
+        sim.scheduler.worker().launches[0].issue.id.as_str(),
+        "lin-31"
+    );
+    sim.restart(false);
+    sim.run_minutes(5).await;
+    assert_eq!(
+        sim.launches(),
+        4,
+        "the same reply must not start another run"
+    );
+}
+
+#[tokio::test]
 async fn parked_issues_leave_every_slot_free() {
     let mut sim = parked_after_one_run(WaitReason::Human).await;
     let capacity = sim.config.max_concurrent_agents as usize;

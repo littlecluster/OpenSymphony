@@ -7,6 +7,21 @@ failure handling after the route is configured.
 
 This document covers the current local operator workflow for OpenSymphony.
 
+For the [disposable Mac trial](../trial/linked.md), keep the approved plan,
+decision and launch preview outside every worker directory. A withdrawn
+decision blocks new starts. Stop and inspect any running work separately.
+On return, run `trial/mac questions` to see unanswered questions first.
+The host records each decision once for the affected Linear identifiers.
+Use the [Mac verification procedure](../trial/linked.md#verify-each-build)
+for each new build. A failed hook leaves proof outstanding even when polling
+continues. Run `trial/mac finish COMMIT` for the full assembled journey after
+shutdown. Keep the approved seed clean. Resolve conflicting ticket edits and
+recheck the affected work before assembling again. A pending report cannot
+release dependent work. Treat the result as local evidence only.
+For a single clean pause, [resume the same conversation](../trial/linked.md#resume-one-cleanly-paused-issue)
+only after checking the recorded answer and the prior run. The temporary
+second run does not raise concurrency. Never clear usage to make room.
+
 Run detail and TUI projections expose sanitized repository, target commit,
 instruction hash, lease, repair, verification, and cleanup facts when those
 facts are authoritative. Blocked and cleaning states remain distinct from

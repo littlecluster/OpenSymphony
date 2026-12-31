@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -15,7 +16,8 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -86,6 +88,8 @@ class Package:
     waves: list[list[str]]
     repository_mode: str
     repository_aliases: set[str]
+    local_trial: bool = False
+    omit_estimates: bool = False
 
 
 class ValidationError(Exception):
@@ -175,6 +179,12 @@ def load_package(repo_root: Path, manifest_path: Path) -> Package:
     if not isinstance(manifest, dict):
         raise ValidationError("task package manifest must be a YAML mapping")
 
+    local_trial = manifest.get("localTrial", False)
+    if not isinstance(local_trial, bool):
+        errors.append("manifest field localTrial must be a boolean")
+    omit_estimates = manifest.get("omitEstimates", False)
+    if not isinstance(omit_estimates, bool):
+        errors.append("manifest field omitEstimates must be a boolean")
     planning_wave = require_non_empty_string(manifest, "planningWave", errors)
     tasks_dir = require_non_empty_string(manifest, "tasksDir", errors)
     milestones = normalize_milestones(manifest.get("milestones"), errors)
@@ -225,6 +235,8 @@ def load_package(repo_root: Path, manifest_path: Path) -> Package:
         waves=waves,
         repository_mode=repository_mode,
         repository_aliases={alias.strip() for alias in configured_repository_aliases},
+        local_trial=local_trial,
+        omit_estimates=local_trial or omit_estimates,
     )
 
 
@@ -617,6 +629,10 @@ def print_validation_summary(package: Package) -> None:
 
 def print_dry_run(package: Package) -> None:
     print_validation_summary(package)
+    if package.local_trial:
+        print("Local trial: no estimates, project overview edits or pull requests.")
+    elif package.omit_estimates:
+        print("Omitting estimates from Linear writes.")
     print()
     print("Milestones:")
     for milestone in package.milestones:
@@ -629,8 +645,9 @@ def print_dry_run(package: Package) -> None:
 
 
 class LinearClient:
-    def __init__(self, repo_root: Path):
+    def __init__(self, repo_root: Path, *, permit: Callable[[str, dict[str, Any]], bool] | None = None):
         self.repo_root = repo_root
+        self.permit = permit
         self.helper = repo_root / ".agents/skills/linear/scripts/linear_graphql.py"
         self.queries = repo_root / ".agents/skills/linear/queries"
         if not self.helper.is_file():
@@ -644,6 +661,9 @@ class LinearClient:
             json.dump(variables, temp)
             temp_path = temp.name
         try:
+            # A scoped host checks the exact encoded request on every send, including retries.
+            if self.permit is not None and self.permit(query_name, json.loads(Path(temp_path).read_bytes())) is not True:
+                raise LinearError("Tracker action not authorised.")
             result = subprocess.run(
                 [
                     "python3",
@@ -673,6 +693,141 @@ class LinearClient:
         return data
 
 
+def save_yaml(path: Path, payload: dict[str, Any]) -> None:
+    """Make the checkpoint durable before starting an irreversible request."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False)
+    try:
+        with temp:
+            yaml.safe_dump(payload, temp, sort_keys=False)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+    if os.name != "posix":
+        return
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+@dataclass
+class Publication:
+    pending_path: Path
+    identity: dict[str, str]
+    issues: dict[str, dict[str, Any]]
+    blockers: set[tuple[str, str]]
+    milestones: dict[str, dict[str, str]]
+
+    def checkpoint(self) -> None:
+        save_yaml(self.pending_path, {
+            **self.identity,
+            "milestones": self.milestones,
+            "tasks": {key: {"issueId": issue["id"]} for key, issue in self.issues.items()},
+            "blockers": [list(edge) for edge in sorted(self.blockers)],
+        })
+
+
+def recover_publication(
+    client: LinearClient, package: Package, project_slug: str,
+    project: dict[str, Any], team: dict[str, Any], path: Path,
+) -> Publication:
+    if (project.get("slugId") != project_slug
+            or project["issues"].get("pageInfo", {}).get("hasNextPage") is not False):
+        raise LinearError("Wrong project or possibly incomplete issue list. Reconcile before publishing.")
+    identity = {"linearProject": project_slug, "planningWave": package.planning_wave,
+                "projectId": project["id"], "teamId": team["id"]}
+    # Detect a changed task body even if the wave and all identifiers are unchanged.
+    tasks = [{k: v for k, v in asdict(task).items() if k != "path"} for task in package.tasks.values()]
+    # Preserve the identity of existing publications in both original modes.
+    mode = "omitEstimates" if package.omit_estimates and not package.local_trial else package.local_trial
+    content = json.dumps([mode, package.milestones, tasks], sort_keys=True)
+    identity["packageSHA256"] = hashlib.sha256(content.encode()).hexdigest()
+    pending = path.with_suffix(".pending.yaml")
+    matches = issues_by_provenance(project, package.planning_wave)
+    issues = {key: matches[key] for key in package.tasks if key in matches}
+    catalog = project.get("projectMilestones") or {}
+    if catalog.get("pageInfo", {}).get("hasNextPage") is not False or not isinstance(catalog.get("nodes"), list):
+        raise LinearError("Incomplete milestone list. Reconcile before publishing.")
+    milestones = {}
+    for row in catalog["nodes"]:
+        name = row.get("name")
+        if name in package.milestones:
+            if not row.get("id") or name in milestones:
+                raise LinearError("Ambiguous milestone. Reconcile before publishing.")
+            milestones[name] = row["id"]
+    for key, issue in issues.items():
+        task = package.tasks[key]
+        live = issue.get("projectMilestone")
+        if (not isinstance(live, dict) or live.get("name") != task.milestone
+                or not live.get("id") or live["id"] != milestones.get(task.milestone)):
+            raise LinearError(f"Different or missing milestone for {key}. Reconcile before publishing.")
+        files = re.findall(r"<!--\s*task-source-file:\s*(.*?)\s*-->", issue["description"])
+        if (issue.get("title") != task.title or files != [task.file]
+                or issue.get("team", {}).get("id") != team["id"]):
+            raise LinearError(f"Source mismatch for {key}. Reconcile before publishing.")
+
+    expected = {(before, task.id) for task in package.tasks.values() for before in task.blocked_by}
+    recorded = set()
+    for source in (path, pending):
+        if not source.exists():
+            continue
+        state = load_publish_file(source)
+        # Older final mappings have no project/team IDs, only the slug and wave.
+        required = {"linearProject", "planningWave"} | (state.keys() & {"projectId", "teamId"})
+        keys = identity.keys() if source == pending else required
+        if any(state.get(key) != identity[key] for key in keys):
+            raise LinearError(f"Project, team, wave or pending task content changed in {source.name}.")
+        if not isinstance(state.get("tasks"), dict) or not state["tasks"]:
+            raise LinearError(f"Invalid task mapping in {source.name}.")
+        saved_milestones = state.get("milestones")
+        needed = (set(package.milestones) if source == pending else
+                  {package.tasks[k].milestone for k in state["tasks"] if k in package.tasks})
+        if not isinstance(saved_milestones, dict) or not needed.issubset(saved_milestones):
+            raise LinearError(f"Missing milestone IDs in {source.name}. Reconcile before publishing.")
+        for name, saved in saved_milestones.items():
+            if name in package.milestones and (not isinstance(saved, dict) or not saved.get("milestoneId")
+                                               or saved["milestoneId"] != milestones.get(name)):
+                raise LinearError(f"Saved milestone changed in {source.name}. Reconcile before publishing.")
+        for key, mapped in state["tasks"].items():
+            if not isinstance(mapped, dict) or "issueId" not in mapped or key not in issues:
+                raise LinearError(f"Cannot confirm {key}. Check Linear before retrying.")
+            if source == pending and mapped["issueId"] is None:
+                continue  # Exactly one matching issue was found for this uncertain create.
+            if mapped["issueId"] != issues[key]["id"]:
+                raise LinearError(f"Wrong Linear issue for {key}. Reconcile before publishing.")
+        pairs = state.get("blockers", [] if source == path else None)
+        if not isinstance(pairs, list) or not all(is_string_list(pair) and len(pair) == 2 for pair in pairs):
+            raise LinearError(f"Invalid dependency mapping in {source.name}.")
+        recorded.update(tuple(pair) for pair in pairs)
+
+    # Check the tracker before retrying a link. A duplicate error is not proof of its direction.
+    links = set()
+    known = {(a, b) for a, b in expected if a in issues and b in issues}
+    if known:
+        data = client.call("project_task_graph_dependencies.graphql", {"slug": project_slug, "first": 250})
+        connection = data["data"]["issues"]
+        if connection.get("pageInfo", {}).get("hasNextPage") is not False:
+            raise LinearError("Incomplete dependency list. Reconcile before publishing.")
+        nodes = {item["id"]: item for item in connection["nodes"]}
+        for a, b in known:
+            target = nodes.get(issues[b]["id"])
+            if not target or target["inverseRelations"].get("pageInfo", {}).get("hasNextPage") is not False:
+                raise LinearError(f"Cannot confirm dependencies for {b}.")
+            count = sum(link["type"] == "blocks" and link["issue"]["id"] == issues[a]["id"]
+                        for link in target["inverseRelations"]["nodes"])
+            if count > 1:
+                raise LinearError(f"Duplicate blocker {a} -> {b}.")
+            if count == 1:
+                links.add((a, b))
+    if not recorded.issubset(links):
+        raise LinearError("Cannot confirm previously requested dependencies. Check Linear before retrying.")
+    return Publication(pending, identity, issues, links, {})
+
+
 def apply_to_linear(
     package: Package,
     project_slug: str,
@@ -680,21 +835,47 @@ def apply_to_linear(
     publish_path: Path,
     update_project_overview: bool,
 ) -> None:
+    # Serialize publishers sharing the same mapping directory on Mac and Linux.
+    publish_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "posix":
+        return publish_locked(package, project_slug, team_key, publish_path, update_project_overview)
+    import fcntl
+
+    directory = os.open(publish_path.parent, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LinearError("A publisher is already using this directory.") from exc
+        publish_locked(package, project_slug, team_key, publish_path, update_project_overview)
+    finally:
+        os.close(directory)
+
+
+def publish_locked(
+    package: Package, project_slug: str, team_key: str | None,
+    publish_path: Path, update_project_overview: bool,
+) -> None:
     client = LinearClient(package.repo_root)
     state = load_project_state(client, project_slug)
     project = state["project"]
     team = select_team(project, team_key)
-    publish = load_publish_file(publish_path)
+    publication = recover_publication(client, package, project_slug, project, team, publish_path)
 
     milestone_map = ensure_milestones(client, package, project)
-    issue_map = ensure_issues(client, package, project, team, milestone_map, publish)
-    apply_blockers(client, package, issue_map)
+    publication.milestones = {name: {"milestoneId": row["id"], "name": row["name"]}
+                              for name, row in milestone_map.items()}
+    if publication.issues:
+        publication.checkpoint()  # An update can also lose its reply before a first mapping exists.
+    issue_map = ensure_issues(client, package, project, team, milestone_map, publication)
+    apply_blockers(client, package, publication)
     rewrite_issue_bodies(client, package, milestone_map, issue_map, project_slug)
 
-    if update_project_overview:
+    if update_project_overview and not package.local_trial:
         update_overview(client, package, issue_map, project)
 
-    write_publish_file(publish_path, package, project_slug, milestone_map, issue_map)
+    write_publish_file(publish_path, package, publication, issue_map)
+    publication.pending_path.unlink(missing_ok=True)
     print(f"published tasks: {len(issue_map)}")
     print(f"publish mapping: {publish_path}")
 
@@ -757,33 +938,15 @@ def ensure_issues(
     project: dict[str, Any],
     team: dict[str, Any],
     milestone_map: dict[str, dict[str, Any]],
-    publish: dict[str, Any],
+    publication: Publication,
 ) -> dict[str, dict[str, Any]]:
-    existing_by_provenance = issues_by_provenance(project, package.planning_wave)
-    publish_tasks = publish.get("tasks", {}) if isinstance(publish.get("tasks"), dict) else {}
-    issue_map: dict[str, dict[str, Any]] = {}
+    issue_map = publication.issues
     area_label_ids = ensure_area_labels(client, package, team)
     repository_label_ids = ensure_repository_labels(client, package, team)
-    project_issues_by_id = {
-        issue.get("id"): issue
-        for issue in project.get("issues", {}).get("nodes", [])
-        if issue.get("id")
-    }
-
     for wave in package.waves:
         for task_id in wave:
             task = package.tasks[task_id]
-            mapped = publish_tasks.get(task_id, {}) if isinstance(publish_tasks.get(task_id), dict) else {}
-            existing = None
-            if mapped.get("issueId"):
-                existing = project_issues_by_id.get(mapped["issueId"], {}).copy()
-                if not existing:
-                    existing = fetch_issue_for_label_merge(client, mapped["issueId"])
-                existing.setdefault("id", mapped["issueId"])
-                existing.setdefault("identifier", mapped.get("issue"))
-                existing.setdefault("url", mapped.get("url"))
-            elif task_id in existing_by_provenance:
-                existing = existing_by_provenance[task_id]
+            existing = issue_map.get(task_id)
 
             body = issue_body(package, task, issue_map=None)
             input_data: dict[str, Any] = {
@@ -793,7 +956,7 @@ def ensure_issues(
                 "title": task.title,
                 "description": body,
                 "priority": task.priority,
-                "estimate": task.estimate,
+                **({} if package.omit_estimates else {"estimate": task.estimate}),
             }
             if task.parent:
                 input_data["parentId"] = issue_map[task.parent]["id"]
@@ -827,9 +990,13 @@ def ensure_issues(
                 issue = update_issue(client, existing["id"], input_data)
                 print(f"updated issue: {issue['identifier']} {task.title}")
             else:
+                issue_map[task_id] = {"id": None}
+                publication.checkpoint()
                 issue = create_issue(client, input_data, task.title)
                 print(f"created issue: {issue['identifier']} {task.title}")
             issue_map[task_id] = issue
+            if not existing:
+                publication.checkpoint()
     return issue_map
 
 
@@ -965,21 +1132,22 @@ def issues_by_provenance(project: dict[str, Any], planning_wave: str) -> dict[st
     result: dict[str, dict[str, Any]] = {}
     for issue in project.get("issues", {}).get("nodes", []):
         description = issue.get("description") or ""
-        wave_match = re.search(r"<!--\s*task-planning-wave:\s*(.*?)\s*-->", description)
-        id_match = re.search(r"<!--\s*task-source-id:\s*(.*?)\s*-->", description)
-        if wave_match and id_match and wave_match.group(1) == planning_wave:
-            result[id_match.group(1)] = issue
+        waves = re.findall(r"<!--\s*task-planning-wave:\s*(.*?)\s*-->", description)
+        ids = re.findall(r"<!--\s*task-source-id:\s*(.*?)\s*-->", description)
+        if planning_wave in waves:
+            if len(waves) != 1 or len(ids) != 1 or ids[0] in result:
+                raise LinearError("Missing or duplicate task markers. Reconcile before publishing.")
+            result[ids[0]] = issue
     return result
 
 
 def create_issue(client: LinearClient, input_data: dict[str, Any], title: str) -> dict[str, Any]:
     data = client.call("issue_create.graphql", {"input": input_data}, allow_errors=True)
-    if data.get("errors") and "estimate" in json.dumps(data["errors"]).lower():
-        retry_input = dict(input_data)
-        retry_input.pop("estimate", None)
-        data = client.call("issue_create.graphql", {"input": retry_input})
-    elif data.get("errors"):
+    if data.get("errors"):
         raise LinearError(f"failed to create issue {title}: {json.dumps(data['errors'], indent=2)}")
+    if (data["data"]["issueCreate"].get("success") is not True
+            or not (data["data"]["issueCreate"].get("issue") or {}).get("id")):
+        raise LinearError(f"Unconfirmed issue creation for {title}.")
     return data["data"]["issueCreate"]["issue"]
 
 
@@ -991,20 +1159,24 @@ def update_issue(client: LinearClient, issue_id: str, input_data: dict[str, Any]
         {"id": issue_id, "input": update_input},
         allow_errors=True,
     )
-    if data.get("errors") and "estimate" in json.dumps(data["errors"]).lower():
-        retry_input = dict(update_input)
-        retry_input.pop("estimate", None)
-        data = client.call("issue_update.graphql", {"id": issue_id, "input": retry_input})
-    elif data.get("errors"):
+    if data.get("errors"):
         raise LinearError(f"failed to update issue {issue_id}: {json.dumps(data['errors'], indent=2)}")
-    return data["data"]["issueUpdate"]["issue"]
+    update = data["data"]["issueUpdate"]
+    if update.get("success") is not True or (update.get("issue") or {}).get("id") != issue_id:
+        raise LinearError(f"Unconfirmed update of {issue_id}.")
+    return update["issue"]
 
 
-def apply_blockers(client: LinearClient, package: Package, issue_map: dict[str, dict[str, Any]]) -> None:
+def apply_blockers(client: LinearClient, package: Package, publication: Publication) -> None:
     for task in package.tasks.values():
         for blocker_id in task.blocked_by:
-            blocker = issue_map[blocker_id]
-            blocked = issue_map[task.id]
+            edge = (blocker_id, task.id)
+            if edge in publication.blockers:
+                continue
+            blocker = publication.issues[blocker_id]
+            blocked = publication.issues[task.id]
+            publication.blockers.add(edge)
+            publication.checkpoint()
             data = client.call(
                 "issue_relation_create.graphql",
                 {
@@ -1016,14 +1188,8 @@ def apply_blockers(client: LinearClient, package: Package, issue_map: dict[str, 
                 },
                 allow_errors=True,
             )
-            if data.get("errors"):
-                message = json.dumps(data["errors"]).lower()
-                if "duplicate" in message or "already" in message or "exists" in message:
-                    continue
-                raise LinearError(
-                    f"failed to link {blocker['identifier']} blocks {blocked['identifier']}: "
-                    f"{json.dumps(data['errors'], indent=2)}"
-                )
+            if data.get("errors") or data["data"]["issueRelationCreate"].get("success") is not True:
+                raise LinearError(f"Cannot confirm {blocker['identifier']} blocks {blocked['identifier']}.")
 
 
 def rewrite_issue_bodies(
@@ -1042,7 +1208,7 @@ def rewrite_issue_bodies(
                 "projectMilestoneId": milestone_map[task.milestone]["id"],
                 "description": body,
                 "priority": task.priority,
-                "estimate": task.estimate,
+                **({} if package.omit_estimates else {"estimate": task.estimate}),
             },
         )
     print(f"rewrote issue bodies for project {project_slug}")
@@ -1072,12 +1238,17 @@ def issue_body(package: Package, task: Task, issue_map: dict[str, dict[str, Any]
             f"- Milestone: {task.milestone}\n"
             f"- Areas: {', '.join(area_label_name(area) for area in task.areas) if task.areas else 'None'}\n"
             f"- Repository: {repository_label_name(task.repository_aliases[0]) if task.repository_aliases else 'None'}\n"
-            f"- Priority: {PRIORITY_NAMES.get(task.priority, task.priority)}\n"
-            f"- Estimate: {task.estimate}",
+            f"- Priority: {PRIORITY_NAMES.get(task.priority, task.priority)}"
+            + ("" if package.omit_estimates else f"\n- Estimate: {task.estimate}"),
             "## Definition of Done\n\n"
             "- All acceptance criteria above are satisfied.\n"
-            "- Relevant tests pass, or manual verification evidence is attached.\n"
-            "- A PR implementing this issue is merged to the target branch.",
+            + (
+                "- Record the exact checks, counts, failures and skips. Missing evidence blocks completion.\n"
+                "- Leave the change local for independent verification. Never push, merge or deploy."
+                if package.local_trial else
+                "- Relevant tests pass, or manual verification evidence is attached.\n"
+                "- A PR implementing this issue is merged to the target branch."
+            ),
         ]
     )
 
@@ -1123,22 +1294,15 @@ def update_overview(client: LinearClient, package: Package, issue_map: dict[str,
 def write_publish_file(
     path: Path,
     package: Package,
-    project_slug: str,
-    milestone_map: dict[str, dict[str, Any]],
+    publication: Publication,
     issue_map: dict[str, dict[str, Any]],
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "planningWave": package.planning_wave,
-        "linearProject": project_slug,
+        **publication.identity,
+        "blockers": [list(edge) for edge in sorted(publication.blockers)],
         "publishedAt": datetime.now(timezone.utc).isoformat(),
-        "milestones": {
-            name: {
-                "milestoneId": milestone["id"],
-                "name": milestone["name"],
-            }
-            for name, milestone in milestone_map.items()
-        },
+        "milestones": publication.milestones,
         "tasks": {
             task_id: {
                 "issue": issue["identifier"],
@@ -1149,7 +1313,7 @@ def write_publish_file(
             for task_id, issue in issue_map.items()
         },
     }
-    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    save_yaml(path, payload)
 
 
 if __name__ == "__main__":

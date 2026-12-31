@@ -16,19 +16,19 @@ const source=fs.realpathSync(process.argv[2]), sha=process.argv[3], plan=resolve
 const helper=join(__dirname,'fixture-check.py');
 const digest=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const now=()=>new Date().toISOString();
-const report={started:now(), expectedCommit:sha, plan:'Room Booking draft 2, RB-02 independent P1, A1, A2, A4, A5 (A3 deferred)',
+process.umask(0o077);
+const root=resolve(__dirname,'../../var/trial/booking-review');
+const {out,report,write}=require('./report.cjs')('booking',root);
+Object.assign(report,{expectedCommit:sha, plan:'Room Booking draft 2, RB-02 independent P1, A1, A2, A4, A5 (A3 deferred)',
   planSHA256:digest(plan), harnessSHA256:digest(__filename),
   fixtureHelperSHA256:digest(helper),
   command:'node trial/booking-review/acceptance.cjs DETACHED_CHECKOUT '+sha+' PLAN.md',
   fixtureCommand:'python3 -IB fixtures.py <fresh directory>',previewCommand:'python3 -IB rooms.py <fresh directory>/rooms.db --port 0',
-  node:process.version, playwright:require('playwright/package.json').version, screenshots:[], outcomes:[]};
+  node:process.version, playwright:require('playwright/package.json').version, screenshots:[], outcomes:[]});
 
 // Keep all temporary sessions and evidence outside the checkout being tested.
-process.umask(0o077);
-const root=resolve(__dirname,'../../var/trial/booking-review');
 fs.mkdirSync(root,{recursive:true});
 check(fs.realpathSync(root)===root,'Use a private evidence directory without symlinks');
-const out=fs.mkdtempSync(join(root,'run-'));
 const work=fs.mkdtempSync(join(root,'.run-'));
 const env={HOME:work,TMPDIR:work,LANG:'en_US.UTF-8',PATH:process.env.PATH,GIT_CONFIG_NOSYSTEM:'1'};
 const fixtures=join(work,'fresh'),db=join(fixtures,'rooms.db');
@@ -567,8 +567,13 @@ test('A4/origin','Refuse cross-site writes, absent origin, mismatched host and p
   }
   for(const who of ['guest','outsider','alex']){
     const r=await request(who,'/api/day?member=sam&user=alex&studio=northbank&slot=oak');
-    if(who==='alex'&&r.status===200)check(/Alex Reed/.test(r.body)&&!/Sam/.test(r.body),'Account changed by query');
-    else check(r.status>=400&&!privateText.test(r.body),'Changed request leaked protected data');
+    if(who==='alex'){
+      check(r.status===200,'Member read failed with HTTP '+r.status);
+      check(/Alex Reed/.test(r.body)&&!/Sam/.test(r.body),'Account changed by query');
+    }else{
+      check(!privateText.test(r.body),'Changed request leaked protected data');
+      check(r.status===(who==='guest'?401:403),'Expected denied read for '+who+', received HTTP '+r.status);
+    }
   }
   return 'Six mismatched or absent origin/host requests rejected, three read probes, unchanged access and zero writes.';
 });
@@ -681,6 +686,6 @@ main().catch(e=>{report.setupError=String(e.message).split('\n')[0].slice(0,120)
   const ran=report.outcomes.length,found=tests.length,passed=report.outcomes.filter(t=>t.result==='pass').length;
   report.counts={found,ran,passed,failed:ran-passed,skipped:found-ran};
   if(!found || passed!==found || report.setupError || !report.cleanUnchanged || !report.cleanedUp)process.exitCode=1;
-  fs.writeFileSync(join(out,'report.json'),JSON.stringify(report,null,2)+'\n');
+  write();
   console.log(out,report.counts);
 });

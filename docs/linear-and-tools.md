@@ -11,6 +11,27 @@ OpenSymphony uses Linear in two different ways:
 
 Scheduler correctness must never depend on agent-side ticket writes succeeding.
 
+### Trial publication and approval
+
+The [task publisher](../.agents/skills/convert-tasks-to-linear/SKILL.md) saves
+a pending record before creating an issue or dependency. On restart it checks
+the original project, team, task package and live issue identities. A missing
+reply or incomplete list needs reconciliation before another create.
+Keep the mapping and pending file together on one trusted host.
+For teams without estimates, set `omitEstimates: true` in the manifest
+before publishing. This keeps the normal review steps. An error on a
+create or update stops publication for reconciliation. The converter
+does not retry the write with different fields.
+
+The [Mac trial launcher](../trial/linked.md) checks the selected ticket text
+and the approved plan separately from publication. These checks do not
+change the scheduler's ownership of dispatch or depend on a successful write.
+With a question recorded on the trusted host, a comment or failed check
+can wake the scheduler but cannot answer the question. The host checks
+the relevant decisions again before the worker starts.
+On a continuation the wrapper supplies only that ticket's approved answers
+in a read-only file. Tracker comments never populate it automatically.
+
 ## 2. Orchestrator read adapter
 
 The internal `opensymphony_linear` module is the only tracker adapter used by

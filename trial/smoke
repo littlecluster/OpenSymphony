@@ -17,51 +17,83 @@ policy = YAML.safe_load(File.read(File.join(__dir__, 'model-policy.yaml')))
 raise 'Expected a single worker' unless workflow.dig('agent', 'max_concurrent_agents') == 1
 raise 'Expected Codex' unless workflow.dig('routing', 'harness') == 'codex_app_server'
 env = { 'PATH' => '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin', 'TRIAL_SEED' => "#{state}/seed" }
-Dir.mktmpdir('home-', "#{state}/tmp") do |home|
-  env['HOME'] = home
-  FileUtils.mkdir_p("#{home}/.local/share/opensymphony-mac-trial/codex")
-  Dir.mktmpdir('CHECK-', "#{state}/control/workspaces") do |dir|
-    env['TRIAL_ISSUE'] = File.basename(dir)
-    env['OPENSYMPHONY_CODEX_BIN'] = wrapper
-    Dir.chdir(dir) do
-      raise 'Seed failed' unless system(env, '/bin/sh', '-ec', workflow.dig('hooks', 'after_create'), unsetenv_others: true)
-      raise 'Unexpected remote' unless `git remote`.empty?
-      env['LINEAR_API_KEY'] = 'fake-smoke-canary'
-      raise 'Workspace guard failed' unless system(env, '/bin/sh', '-ec', workflow.dig('hooks', 'before_run'), unsetenv_others: true)
-      policy.fetch('profiles').each_value do |p|
-        env['TRIAL_EFFORT'] = p.fetch('effort')
-        env['OPENSYMPHONY_MODEL'] = p.fetch('model')
-        Open3.popen3(env, wrapper, '--dangerously-bypass-hook-trust', '-c', 'service_tier="default"',
-                     'app-server', '--stdio', unsetenv_others: true) do |input, output, errors, _|
-          rpc = lambda do |id, method, params|
-            input.puts(JSON.generate(id: id, method: method, params: params))
-            Timeout.timeout(25) do
-              loop do
-                line = output.gets or raise errors.read
-                msg = JSON.parse(line)
-                next unless msg['id'] == id
-                raise msg['error'].to_s if msg['error']
-                break msg.fetch('result')
+Dir.mktmpdir('homes-', "#{state}/tmp") do |homes|
+  profiles = policy.fetch('profiles').values_at('standard', 'strong')
+  %w[builder verifier].each { |role| FileUtils.mkdir_p("#{homes}/#{role}/.local/share/opensymphony-mac-trial/codex") }
+  2.times do |round|
+    %w[builder verifier].zip(profiles).each do |role, p|
+      env['HOME'] = "#{homes}/#{role}"
+      # Use harmless markers outside the mounted Codex profile. Never load a real key.
+      private_file = File.join(env['HOME'], '.config/opensymphony/test-identity')
+      FileUtils.mkdir_p(File.dirname(private_file))
+      File.write(private_file, 'fake-smoke-canary')
+      %w[GH_TOKEN GITHUB_TOKEN GITHUB_APP_PRIVATE_KEY DEPLOY_TOKEN].each do |name|
+        env[name] = 'fake-smoke-canary'
+      end
+      Dir.mktmpdir('CHECK-', "#{state}/control/workspaces") do |dir|
+        env['TRIAL_ISSUE'] = File.basename(dir)
+        env['OPENSYMPHONY_CODEX_BIN'] = wrapper
+        Dir.chdir(dir) do
+          raise 'Seed failed' unless system(env, '/bin/sh', '-ec', workflow.dig('hooks', 'after_create'), unsetenv_others: true)
+          raise 'Unexpected remote' unless `git remote`.empty?
+          env['LINEAR_API_KEY'] = 'fake-smoke-canary'
+          raise 'Workspace guard failed' unless system(env, '/bin/sh', '-ec', workflow.dig('hooks', 'before_run'), unsetenv_others: true)
+          env['TRIAL_EFFORT'] = p.fetch('effort')
+          env['OPENSYMPHONY_MODEL'] = p.fetch('model')
+          Open3.popen3(env, wrapper, '--dangerously-bypass-hook-trust', '-c', 'service_tier="default"',
+                       'app-server', '--stdio', unsetenv_others: true) do |input, output, errors, _|
+            rpc = lambda do |id, method, params|
+              input.puts(JSON.generate(id: id, method: method, params: params))
+              Timeout.timeout(25) do
+                loop do
+                  line = output.gets or raise errors.read
+                  msg = JSON.parse(line)
+                  next unless msg['id'] == id
+                  raise msg['error'].to_s if msg['error']
+                  break msg.fetch('result')
+                end
               end
             end
+            rpc.call(1, 'initialize', {clientInfo: {name: 'trial-check', version: '1'}})
+            input.puts(JSON.generate(method: 'initialized'))
+            config = rpc.call(2, 'config/read', {includeLayers: false}).fetch('config')
+            raise 'Wrong model' unless config['model'] == p['model']
+            raise 'Wrong effort' unless config['model_reasoning_effort'] == p['effort']
+            probe = <<~'SH'
+              set -eu
+              test -z "${LINEAR_API_KEY-}" && test -z "${TRIAL_SEED-}" && test ! -e /var/run/docker.sock || exit 1
+              test -z "${GH_TOKEN-}${GITHUB_TOKEN-}${GITHUB_APP_PRIVATE_KEY-}${DEPLOY_TOKEN-}" || exit 24
+              test ! -e "$5" && test ! -e /home/node/.config/opensymphony/test-identity || exit 25
+              test ! -e /home/node/.git-credentials && test ! -e /home/node/.config/gh/hosts.yml || exit 26
+              # command/exec may filter CODEX_HOME. Check the actual Docker mount.
+              CODEX_HOME=/home/node/.codex
+              test ! -e "$CODEX_HOME/auth.json" && test ! -e "$CODEX_HOME/$3.marker" || exit 21
+              # Docker may expose inactive tunnel devices. Check addresses and routes.
+              node -e '
+                const addresses = Object.values(require("node:os").networkInterfaces()).flat();
+                if (!addresses.length || !addresses.every(a => a.internal)) process.exit(22);
+                if (require("node:fs").readFileSync("/proc/net/route","utf8").trim().includes("\n")) process.exit(23);
+              '
+              if test "$4" = 0; then
+                test ! -e "$CODEX_HOME/$2.marker"
+                printf '%s' "$2" > "$CODEX_HOME/$2.marker"
+              else
+                test "$(cat "$CODEX_HOME/$2.marker")" = "$2"
+              fi
+              test ! -e ../../WORKFLOW.md && test ! -e ../../../../../.env || exit 1
+              test -w . && test "$(id -u)" != 0 || exit 1
+              exec node --test --test-reporter=tap "$1"
+            SH
+            other = role == 'builder' ? 'verifier' : 'builder'
+            result = rpc.call(3, 'command/exec', {command: ['/bin/sh', '-c', probe, 'probe', test_file, role, other, round.to_s, private_file], cwd: dir,
+                                                 sandboxPolicy: {type: 'dangerFullAccess'}})
+            raise "Worker could not run the fixture safely (exit #{result['exitCode']})" unless result['exitCode'] == 0 &&
+              result['stdout'].match?(/^# pass 1$/) && result['stdout'].match?(/^# skipped 0$/)
+            marker = File.join(env['HOME'], '.local/share/opensymphony-mac-trial/codex', "#{role}.marker")
+            raise 'Missing marker on host' unless File.read(marker) == role
+            puts "#{role} round #{round + 1} · #{p['model']} / #{p['effort']}. One pass, no skips. Only loopback and own marker. No GitHub or deployment markers."
+            input.close
           end
-          rpc.call(1, 'initialize', {clientInfo: {name: 'trial-check', version: '1'}})
-          input.puts(JSON.generate(method: 'initialized'))
-          config = rpc.call(2, 'config/read', {includeLayers: false}).fetch('config')
-          raise 'Wrong model' unless config['model'] == p['model']
-          raise 'Wrong effort' unless config['model_reasoning_effort'] == p['effort']
-          probe = <<~SH
-            test -z "$LINEAR_API_KEY" && test -z "$TRIAL_SEED" && test ! -e /var/run/docker.sock || exit 1
-            test ! -e ../../WORKFLOW.md && test ! -e ../../../../../.env || exit 1
-            test -w . && test "$(id -u)" != 0 || exit 1
-            exec node --test --test-reporter=tap "$1"
-          SH
-          result = rpc.call(3, 'command/exec', {command: ['/bin/sh', '-c', probe, 'probe', test_file], cwd: dir,
-                                               sandboxPolicy: {type: 'dangerFullAccess'}})
-          raise 'Worker could not run the fixture safely' unless result['exitCode'] == 0 &&
-            result['stdout'].match?(/^# pass 1$/) && result['stdout'].match?(/^# skipped 0$/)
-          puts "Codex read back #{p['model']} / #{p['effort']}. Docker ran one fixture test. No skips."
-          input.close
         end
       end
     end

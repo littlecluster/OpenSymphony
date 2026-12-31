@@ -4,6 +4,7 @@ set -eu
 unset LINEAR_API_KEY
 base=$(cd "$(dirname "$0")/../var/trial" && pwd -P)
 work=/home/node
+answers=
 refuse_workspace() {
   echo 'Refusing work outside the selected issue set' >&2
   exit 1
@@ -22,15 +23,24 @@ case "$*" in
       test "$issue" = "${TRIAL_ISSUE-}" || refuse_workspace
     fi
     if test "$*" = check-workspace; then exit 0; fi
-    # The host reads Linear again for scheduled work. Direct, non-ticket
-    # probes use their own workspace and do not receive a project binding.
+    # Only offline probes may omit a reviewed launch.
     if test -n "${TRIAL_PROJECT_SHA256-}"; then
-      /usr/bin/env -i PATH=/usr/bin:/bin TRIAL_PROJECT_SHA256="$TRIAL_PROJECT_SHA256" \
-        "$(dirname "$0")/mac" verify-start
+      answers=$(/usr/bin/env -i PATH=/usr/bin:/bin TRIAL_PROJECT_SHA256="$TRIAL_PROJECT_SHA256" \
+        OPENSYMPHONY_MODEL="${OPENSYMPHONY_MODEL-}" TRIAL_EFFORT="${TRIAL_EFFORT-}" \
+        "$(dirname "$0")/mac" verify-start)
     elif test "${TRIAL_LIVE-}" = 1; then
-      case "$issue" in *-[0-9]*) refuse_workspace ;; esac
+      refuse_workspace
     fi
     if test "$*" = check-start; then exit 0; fi
+    if test -z "${TRIAL_PROJECT_SHA256-}"; then
+      /usr/bin/ruby -e '
+        base, home = ARGV
+        path = File.join(home, ".local/share/opensymphony-mac-trial/codex")
+        abort "Expected a disposable home" unless
+          home.match?(%r{\A#{Regexp.escape(base)}/tmp/homes-[a-zA-Z0-9_-]+/(builder|verifier)\z}) &&
+          File.directory?(path) && File.realpath(path) == path && !File.exist?(File.join(path, "auth.json"))
+      ' "$base" "$HOME"
+    fi
     ;;
 esac
 runtime="$base/runtime/package/vendor/aarch64-unknown-linux-musl"
@@ -38,9 +48,10 @@ test -x "$runtime/bin/codex" || { echo 'Missing Linux Codex runtime' >&2; exit 1
 home="$HOME/.local/share/opensymphony-mac-trial/codex"
 network=none
 session=false
+watch=false
 mount=
 case "$*" in
-  '--version'|'app-server --help') ;;
+  'inspect-runtime'|'--version'|'app-server --help') ;;
   'login status') session=true ;;
   'app-server generate-json-schema --out '*)
     test "$#" -eq 4
@@ -55,6 +66,7 @@ case "$*" in
     ;;
   *'app-server --stdio')
     case "${TRIAL_EFFORT-}" in low|medium|high|xhigh) ;; *) exit 1 ;; esac
+    watch=true
     mount="$work"
     session=true
     if test "${TRIAL_LIVE-}" = 1; then network=bridge; fi
@@ -63,7 +75,22 @@ case "$*" in
     ;;
   *) echo 'Unexpected Codex command' >&2; exit 1 ;;
 esac
-set -- node:20 /opt/codex/bin/codex "$@"
+docker=/usr/local/bin/docker
+if ! test -x "$docker"; then docker=/opt/homebrew/bin/docker; fi
+# The global socket may belong to a different logged-in Mac account.
+# The offline smoke test deliberately replaces HOME.
+socket=$(/usr/bin/ruby -retc -e 'print Etc.getpwuid.dir')/.docker/run/docker.sock
+if test -S "$socket"; then
+  unset DOCKER_CONTEXT
+  export DOCKER_HOST="unix://$socket"
+fi
+# Inspect the tag once. Always run by the checked ID, never by tag.
+guard="$(dirname "$0")/runtime.rb"
+if test "$*" = inspect-runtime; then
+  exec /usr/bin/ruby "$guard" inspect "$docker" "$runtime"
+fi
+image=$(/usr/bin/ruby "$guard" verify "$docker" "$runtime")
+set -- "$image" /opt/codex/bin/codex "$@"
 if "$session"; then
   test -d "$home" || { echo 'No isolated Codex home' >&2; exit 1; }
   set -- --env CODEX_HOME=/home/node/.codex --mount "type=bind,source=$home,target=/home/node/.codex" "$@"
@@ -71,11 +98,17 @@ fi
 if test -n "$mount"; then
   set -- --mount "type=bind,source=$mount,target=$mount" "$@"
 fi
-docker=/usr/local/bin/docker
-if ! test -x "$docker"; then docker=/opt/homebrew/bin/docker; fi
-exec "$docker" run --rm --init -i --pull=never --network "$network" \
+if test -n "$answers"; then
+  test "$answers" = "$base/answers/$issue-$TRIAL_PROJECT_SHA256.json" || refuse_workspace
+  set -- --mount "type=bind,source=$answers,target=/opt/trial-decisions.json,readonly" "$@"
+fi
+set -- --rm --init -i --pull=never --network "$network" \
   --user node --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --pids-limit 256 --memory 2g --tmpfs /tmp:rw,nosuid,nodev,size=256m \
   --tmpfs /home/node:rw,nosuid,nodev,uid=1000,gid=1000,size=128m \
   --workdir "$work" \
   --mount "type=bind,source=$runtime,target=/opt/codex,readonly" "$@"
+if "$watch"; then
+  exec /usr/bin/ruby "$guard" watch "$docker" "$@"
+fi
+exec "$docker" run "$@"

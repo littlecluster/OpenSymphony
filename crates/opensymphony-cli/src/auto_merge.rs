@@ -33,7 +33,10 @@ const ASSETS: &[Asset] = &[
     Asset {
         path: ".github/scripts/review_gate.py",
         contents: include_str!("../../../.github/scripts/review_gate.py"),
-        earlier: &["0ce2166b27be102cb8e846f0d0e6e5b6d89030d867ee22c4f7fb6aa85f9c2acd"],
+        earlier: &[
+            "0ce2166b27be102cb8e846f0d0e6e5b6d89030d867ee22c4f7fb6aa85f9c2acd",
+            "af0b6dd9a9b1c91d788ebd845337ab64ee421c5e99835f8b6cca1572086505b1",
+        ],
     },
 ];
 const CLAUDE_ASSET: Asset = Asset {
@@ -62,6 +65,15 @@ pub(super) enum Mode {
 struct Policy {
     mode: Mode,
     required_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    app_checks: Vec<AppCheck>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppCheck {
+    name: String,
+    app_id: std::num::NonZeroU64,
 }
 
 // Check every parent before following paths in an initialized checkout.
@@ -184,6 +196,7 @@ pub(super) fn configure(
         None => Policy {
             mode: Mode::Manual,
             required_checks: Vec::new(),
+            app_checks: Vec::new(),
         },
     };
     let mut changes = Vec::new();
@@ -201,11 +214,15 @@ pub(super) fn configure(
         if !checks.is_empty() {
             policy.required_checks = checks.to_vec();
         }
-        let names = &policy.required_checks;
-        if names.is_empty()
-            || names.iter().collect::<BTreeSet<_>>().len() != names.len()
-            || names.iter().any(|s| {
-                s.is_empty()
+        let mut names = policy
+            .required_checks
+            .iter()
+            .chain(policy.app_checks.iter().map(|check| &check.name));
+        let mut seen = BTreeSet::new();
+        if policy.required_checks.is_empty()
+            || names.any(|s| {
+                !seen.insert(s)
+                    || s.is_empty()
                     || s.trim() != s
                     || s.chars().any(char::is_control)
                     || s == "code-review-clean"

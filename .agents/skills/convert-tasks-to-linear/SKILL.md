@@ -90,6 +90,8 @@ Targeted publishing safety:
 - When the user asks to create or publish only specific tasks, do not run `convert_tasks_to_linear.py apply` against the full canonical `docs/tasks/task-package.yaml`.
 - For targeted additions, create or update only the requested task files, create the Linear issues directly or through a temporary narrow manifest, then update `docs/tasks/linear-publish.yaml` only from the returned Linear issue IDs.
 - Before reusing a task source ID, check local docs and live Linear provenance (`task-source-id`) for an existing match. If the ID already belongs to a different title, milestone, or source file, stop and ask instead of updating it.
+- On recovery, compare each matching ticket’s milestone name and ID with the complete project list and any saved mapping before writing. If a ticket moved, leave it in place and reconcile the change first.
+- Pending and final mappings keep milestone IDs. A replacement with the same name is a different milestone. If an older record lacks the IDs, pause and reconcile it with the original approval before retrying. Do not copy IDs from the current tracker just to clear the hold.
 
 Publish to Linear:
 
@@ -110,6 +112,10 @@ Successful `apply` writes `docs/tasks/linear-publish.yaml`:
 planningWave: rich-client-hosted-mode
 linearProject: my-project-5250e49b61f4
 publishedAt: "2026-05-12T10:30:00-05:00"
+milestones:
+  Pilot:
+    milestoneId: "example-milestone-id"
+    name: Pilot
 tasks:
   TASK-001:
     issue: COE-123
@@ -125,6 +131,32 @@ adds short HTML comments to Linear issue descriptions as a recovery aid:
 <!-- task-planning-wave: rich-client-hosted-mode -->
 <!-- task-source-id: TASK-001 -->
 ```
+
+For a team that has disabled estimates, set `omitEstimates: true` in the
+manifest before the first publication. Keep the task estimates in the
+source files for planning. This omits them from Linear writes and preserves
+the normal pull request and project overview rules. Keep the setting fixed
+during recovery. Reconcile any uncertain write before trying again.
+
+For a disposable local-only exercise, a manifest may set `localTrial: true`.
+It keeps estimates out of tracker writes, leaves the project overview alone
+and ends at independent local review. It still publishes the listed issues,
+milestones, labels and links on an authorised `apply`. A dry run is read-only.
+
+## Recover an interrupted publication
+
+Use the original manifest, project, team and publish path. On the Mac, the
+converter serializes runs in that directory. Use one publisher and one
+mapping across machines. Keep the adjacent `.pending.yaml` file with the
+final mapping. The converter records a request before creating a ticket or
+link and verifies the result in Linear on restart. A missing reply can still
+mean a successful save.
+
+If the read is incomplete, a marker is ambiguous, the pending package has
+changed or an earlier request is unconfirmed, stop and reconcile with the
+original tracker records. Do not remove the checkpoint to force a retry.
+Verify the actual issues, labels, links and approval separately before any
+worker starts. A publish result never authorises execution.
 
 ## Conversion Behavior
 
